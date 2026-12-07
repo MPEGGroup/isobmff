@@ -29,3 +29,5 @@ add_executable(
 )
 
 target_link_libraries(unit_tests LINK_PUBLIC libisomediafile)
+
+add_test(NAME unit_tests COMMAND unit_tests)

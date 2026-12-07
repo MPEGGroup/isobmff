@@ -4,6 +4,7 @@ project(IsoLib)
 
 option(SET_CUSTOM_OUTPUT_DIRS "Set custom output directories for artifacts" OFF)
 option(ISOBMFF_BUILD_LIB_ONLY "Build only libisomediafile (skip examples/tools/tests)" OFF)
+option(ISOBMFF_BUILD_TESTS "Build the unit tests even when ISOBMFF_BUILD_LIB_ONLY is ON" OFF)
 
 if(SET_CUSTOM_OUTPUT_DIRS)
   set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/lib)
@@ -50,5 +51,9 @@ if(NOT ISOBMFF_BUILD_LIB_ONLY)
   add_subdirectory(IsoLib/isoiff_tool)
   add_subdirectory(IsoLib/pcm_audio_example)
   add_subdirectory(IsoLib/vvc_base)
+endif()
+
+if(ISOBMFF_BUILD_TESTS OR NOT ISOBMFF_BUILD_LIB_ONLY)
+  enable_testing()
   add_subdirectory(test)
 endif()
