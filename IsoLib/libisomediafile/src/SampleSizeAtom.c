@@ -71,24 +71,30 @@ static MP4Err addSamples(struct MP4SampleSizeAtom *self, u32 sampleCount, MP4Han
 
     newsize = (sampleCount + self->sampleCount + 1) * sizeof(u32);
 
-    if((self->sizes == NULL) && self->sampleCount)
-    {
-      u32 i1;
-      self->allocatedSize = newsize;
-      if(self->allocatedSize < allocation_size) self->allocatedSize = allocation_size;
-
-      self->sizes = (u32 *)calloc(self->allocatedSize, 1);
-      TESTMALLOC(self->sizes);
-      for(i1 = 0; i1 < self->sampleCount; i1++)
-        self->sizes[i1] = self->sampleSize;
-    }
-
     if(self->allocatedSize < newsize)
     {
+      u32 oldAllocated = self->allocatedSize;
+      u32 *grown;
+      if(self->allocatedSize < allocation_size) self->allocatedSize = allocation_size;
       while(self->allocatedSize < newsize)
         self->allocatedSize += allocation_size;
-      self->sizes = realloc(self->sizes, self->allocatedSize);
-      TESTMALLOC(self->sizes);
+      grown = (u32 *)realloc(self->sizes, self->allocatedSize);
+      if(grown == NULL)
+      {
+        self->allocatedSize = oldAllocated;
+        BAILWITHERROR(MP4NoMemoryErr);
+      }
+      self->sizes = grown;
+    }
+
+    /* Switching from "all samples have sampleSize" to a table: back-fill the existing samples.
+       This must not depend on whether the table buffer was already allocated: an empty first
+       call (MP4AddMediaSamples with 0 samples, used before writing fragments) allocates it. */
+    if(self->sampleSize != 0)
+    {
+      u32 i1;
+      for(i1 = 0; i1 < self->sampleCount; i1++)
+        self->sizes[i1] = self->sampleSize;
     }
 
     if(sizesCount > 1)
