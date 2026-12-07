@@ -362,7 +362,8 @@ static MP4Err addSamples(struct MP4SampleTableAtom *self, u32 sampleCount, u64 s
     err = stss->addSamples(stss, beginningSampleNumber, sampleCount, syncSamplesH);
     if(err) goto bail;
   }
-  sampleDescriptionIndex = stsd->getEntryCount(stsd);
+  sampleDescriptionIndex =
+    self->currentSampleEntryIndex ? self->currentSampleEntryIndex : stsd->getEntryCount(stsd);
   if(sampleDescriptionIndex == 0)
   {
     BAILWITHERROR(MP4InvalidMediaErr);

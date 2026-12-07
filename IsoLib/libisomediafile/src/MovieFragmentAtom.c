@@ -63,7 +63,9 @@ static MP4Err mdatMoved(struct MP4MovieAtom *s, u64 mdatBase, u64 mdatEnd, s32 m
     err = MP4GetListEntry(self->atomList, i, (char **)&traf);
     if(err) goto bail;
     if(traf == NULL) BAILWITHERROR(MP4InvalidMediaErr);
-    err = traf->mdatMoved((struct MP4MediaInformationAtom *)traf, mdatBase, mdatEnd, mdatOffset);
+    /* trun data offsets are relative to the moof: skip the moof and the mdat header */
+    err = traf->mdatMoved((struct MP4MediaInformationAtom *)traf, mdatBase, mdatEnd,
+                          mdatOffset >= 0 ? (s32)(self->size + 8) : -(s32)(self->size + 8));
     if(err) goto bail;
   }
 bail:

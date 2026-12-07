@@ -91,6 +91,7 @@ static MP4Err mdatMoved(struct MP4MediaInformationAtom *s, u64 mdatBase, u64 mda
   MP4Err err;
   MP4TrackFragmentAtomPtr self;
   MP4TrackFragmentHeaderAtomPtr tfhd;
+  MP4ListItemPtr item;
 
   self = (MP4TrackFragmentAtomPtr)s;
 
@@ -101,7 +102,12 @@ static MP4Err mdatMoved(struct MP4MediaInformationAtom *s, u64 mdatBase, u64 mda
   tfhd = (MP4TrackFragmentHeaderAtomPtr)self->tfhd;
   if(tfhd == NULL) BAILWITHERROR(MP4BadParamErr)
 
-  if(self->samples_use_mdat == 1) tfhd->base_data_offset = mdatOffset;
+  /* tfhd uses default-base-is-moof, so the trun data offsets are moof relative */
+  if(self->samples_use_mdat == 1)
+  {
+    for(item = self->atomList ? self->atomList->head : NULL; item; item = item->link)
+      ((MP4TrackRunAtomPtr)item->data)->data_offset += mdatOffset;
+  }
 
 bail:
   TEST_RETURN(err);
@@ -395,7 +401,7 @@ static MP4Err calculateSize(struct MP4Atom *s)
   tfhd->default_sample_duration = 0;
   tfhd->default_sample_flags    = 0;
   tfhd->default_sample_size     = 0;
-  tfhd_flags                    = tfhd_base_data_offset_present;
+  tfhd_flags                    = tfhd_default_base_is_moof;
 
   if(self->atomList)
   {
@@ -574,12 +580,14 @@ static MP4Err mergeRuns(MP4TrackFragmentAtomPtr self, MP4MediaAtomPtr mdia)
         }
         MP4SetHandleSize(syncSamplesH, synccount * sizeof(u32));
 
+        if(trun->version == 1) stbl->useSignedCompositionTimeOffsets = 1;
         stbl->setDefaultSampleEntry(stbl, tfhd->sample_description_index);
 
         err = mdia->addSampleReference(
           mdia, tfhd->base_data_offset + trun->data_offset, count, durationsH, sizesH, NULL,
           ((flags & trun_sample_composition_times_present) != 0 ? decodingOffsetsH : NULL),
-          (all_sync == 0 ? syncSamplesH : NULL), (havepads != 0 ? padsH : NULL));
+          ((all_sync == 0 || stbl->SyncSample != NULL) ? syncSamplesH : NULL),
+          (havepads != 0 ? padsH : NULL));
         if(err) goto bail;
 
         if(havedeps)
