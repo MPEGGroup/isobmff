@@ -704,3 +704,37 @@ TEST_CASE("fragmented protected write does not leak traf saiz/saio or trex", "[c
   writeFragmented("test_cenc_leak_frag.mp4", key, frags);
   std::remove("test_cenc_leak_frag.mp4");
 }
+
+TEST_CASE("multi-key track: single-key samples use multi-key seig entries too", "[cenc][sai]")
+{
+  /* In a multi-key (version 1) senc every sample is parsed with the multi-key layout, so the
+     'seig' entry of a single-key sample must be a multi-key entry (multi_key_flag 1, one key) as
+     well, or a reader that selects the SAI layout from the entry (GPAC) loses sync. */
+  const std::string path = "test_cenc_sai_mk_flag.mp4";
+  const ISOCencKeyInfo a = ivKey(0x0A, 8, 0x11), b = ivKey(0x0B, 8, 0x22);
+  std::vector<std::vector<Sample>> frags(1);
+  frags[0].push_back(Sample(true, {a, b}, {sub(1, 4, 32), sub(2, 2, 64)}));
+  frags[0].push_back(Sample(true, {a}, {sub(1, 3, 48)}));
+  frags[0].push_back(Sample(true, {b}, {sub(1, 3, 48)}));
+  writeFragmented(path, a, frags);
+
+  const Bytes file = readFile(path);
+  const size_t sgpd = findBox(file, "sgpd");
+  REQUIRE(sgpd != (size_t)-1);
+  REQUIRE(file[sgpd + 8] == 1); /* version 1, entries carry their length */
+  const u32 defaultLength = be32(file, sgpd + 16);
+  REQUIRE(defaultLength == 0);
+  const u32 entries = be32(file, sgpd + 20);
+  CHECK(entries == 3);
+  size_t at = sgpd + 24;
+  for(u32 i = 0; i < entries; i++)
+  {
+    const u32 len = be32(file, at);
+    at += 4;
+    CHECK((file[at] & 0x80) == 0x80); /* multi_key_flag */
+    CHECK(file[at + 2] == 1);         /* isProtected */
+    at += len;
+  }
+  checkRoundTrip(path, flatten(frags));
+  std::remove(path.c_str());
+}

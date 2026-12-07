@@ -345,7 +345,7 @@ static u32 hashGroup(const CencRec *r)
   return h;
 }
 
-static MP4Err serializeSeig(const CencRec *r, MP4Handle h)
+static MP4Err serializeSeig(const CencRec *r, MP4Handle h, int forceMultiKey)
 {
   MP4Err err;
   ISOCencGroupEntry e;
@@ -364,7 +364,7 @@ static MP4Err serializeSeig(const CencRec *r, MP4Handle h)
   }
   else
   {
-    e.multi_key_flag = r->info.keyCount > 1;
+    e.multi_key_flag = r->info.keyCount > 1 || forceMultiKey;
     e.key_count      = r->info.keyCount;
     keys             = (ISOCencKeyEntry *)calloc(r->info.keyCount, sizeof(*keys));
     if(keys == NULL) return MP4NoMemoryErr;
@@ -568,7 +568,7 @@ MP4Err MP4CencFinalizeMedia(MP4MediaAtomPtr mdia)
     if(err) goto bail;
     for(g = 0; g < nGroups; g++)
     {
-      err = serializeSeig(&p->rec[groupFirst[g]], h);
+      err = serializeSeig(&p->rec[groupFirst[g]], h, anyMulti);
       if(err) goto bail;
       err = mdia->addGroupDescription(mdia, SEIG, h, &groupIndex[g]);
       if(err) goto bail;
