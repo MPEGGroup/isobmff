@@ -718,7 +718,7 @@ TEST_CASE("multi-key track: single-key samples use multi-key seig entries too", 
   frags[0].push_back(Sample(true, {b}, {sub(1, 3, 48)}));
   writeFragmented(path, a, frags);
 
-  const Bytes file = readFile(path);
+  const Bytes file  = readFile(path);
   const size_t sgpd = findBox(file, "sgpd");
   REQUIRE(sgpd != (size_t)-1);
   REQUIRE(file[sgpd + 8] == 1); /* version 1, entries carry their length */
@@ -736,5 +736,39 @@ TEST_CASE("multi-key track: single-key samples use multi-key seig entries too", 
     at += len;
   }
   checkRoundTrip(path, flatten(frags));
+  std::remove(path.c_str());
+}
+
+TEST_CASE("flat file: the senc is a child of the trak, saiz and saio stay in the stbl",
+          "[cenc][sai]")
+{
+  /* ISO/IEC 23001-7: the senc is a child of the TrackBox or the TrackFragmentBox */
+  const std::string path = "test_cenc_senc_in_trak.mp4";
+  ISOCencKeyInfo key     = constKey(0x33);
+  Sample s(true, {key}, {sub(1, 5, 100), sub(1, 7, 32)});
+  {
+    Writer w(key);
+    REQUIRE(MP4BeginMediaEdits(w.media) == MP4NoErr);
+    for(int i = 0; i < 3; i++)
+      addSample(w.media, w.entryH, s);
+    REQUIRE(MP4EndMediaEdits(w.media) == MP4NoErr);
+    REQUIRE(MP4WriteMovieToFile(w.moov, path.c_str()) == MP4NoErr);
+  }
+  const Bytes file  = readFile(path);
+  const size_t trak = findBox(file, "trak"), stbl = findBox(file, "stbl");
+  const size_t senc = findBox(file, "senc");
+  REQUIRE(trak != (size_t)-1);
+  REQUIRE(stbl != (size_t)-1);
+  REQUIRE(senc != (size_t)-1);
+  const size_t trakEnd = trak + be32(file, trak), stblEnd = stbl + be32(file, stbl);
+  CHECK((senc > trak && senc + be32(file, senc) <= trakEnd));
+  CHECK(!(senc > stbl && senc < stblEnd));
+  for(const char *t : {"saiz", "saio"})
+  {
+    const size_t at = findBox(file, t);
+    REQUIRE(at != (size_t)-1);
+    CHECK((at > stbl && at < stblEnd));
+  }
+  checkRoundTrip(path, std::vector<Sample>(3, s));
   std::remove(path.c_str());
 }
