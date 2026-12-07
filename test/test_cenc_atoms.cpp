@@ -209,6 +209,14 @@ TEST_CASE("CencAtomsTenc.ParseRejectsMalformed", "[cenc]")
   bad_iv.insert(bad_iv.end(), kKid, kKid + 16);
   CHECK((parse(bad_iv)) != (MP4NoErr));
 
+  // Constant IV size of 12 (only 8 and 16 are defined).
+  std::vector<uint8_t> odd_const = tenc_header(45, 1);
+  odd_const.insert(odd_const.end(), {0x00, 0x19, 0x01, 0x00});
+  odd_const.insert(odd_const.end(), kKid, kKid + 16);
+  odd_const.push_back(12);
+  odd_const.insert(odd_const.end(), 12, 0xAA);
+  CHECK((parse(odd_const)) != (MP4NoErr));
+
   // Constant IV size of 17.
   std::vector<uint8_t> big_const = tenc_header(50, 1);
   big_const.insert(big_const.end(), {0x00, 0x19, 0x01, 0x00});
@@ -1085,6 +1093,7 @@ TEST_CASE("CencAtomsSeig.SerializeRejectsInvalidEntries", "[cenc]")
   ISOCencKeyEntry good             = make_key(0x01, 8, 0, 0);
   ISOCencKeyEntry bad_iv           = make_key(0x01, 4, 0, 0);
   ISOCencKeyEntry big_constant     = make_key(0x01, 0, 17, 0);
+  ISOCencKeyEntry odd_constant     = make_key(0x01, 0, 12, 0);
   ISOCencKeyEntry constant_with_iv = make_key(0x01, 8, 4, 0);
   ISOCencKeyEntry two[2]           = {good, good};
 
@@ -1103,6 +1112,7 @@ TEST_CASE("CencAtomsSeig.SerializeRejectsInvalidEntries", "[cenc]")
     {"isProtected 2", {0, 0, 0, 2, 1, &good}},
     {"IV size 4", {0, 0, 0, 1, 1, &bad_iv}},
     {"constant IV size 17", {0, 0, 0, 1, 1, &big_constant}},
+    {"constant IV size 12", {0, 0, 0, 1, 1, &odd_constant}},
     {"constant IV with per-sample IV", {0, 0, 0, 1, 1, &constant_with_iv}},
   };
   for(const auto &c : cases)

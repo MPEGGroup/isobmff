@@ -25,7 +25,8 @@ static MP4Err checkFields(MP4TrackEncryptionAtomPtr self)
     BAILWITHERROR(MP4BadDataErr);
   if(self->default_isProtected == 1 && self->default_Per_Sample_IV_Size == 0)
   {
-    if(self->default_constant_IV_size > TENC_MAX_CONSTANT_IV_SIZE) BAILWITHERROR(MP4BadDataErr);
+    if(self->default_constant_IV_size != 8 && self->default_constant_IV_size != 16)
+      BAILWITHERROR(MP4BadDataErr);
   }
   else if(self->default_constant_IV_size != 0)
     BAILWITHERROR(MP4BadDataErr);
@@ -119,7 +120,8 @@ static MP4Err createFromInputStream(MP4AtomPtr s, MP4AtomPtr proto, MP4InputStre
   if(self->default_isProtected == 1 && self->default_Per_Sample_IV_Size == 0)
   {
     GET8(default_constant_IV_size);
-    if(self->default_constant_IV_size > TENC_MAX_CONSTANT_IV_SIZE) BAILWITHERROR(MP4BadDataErr);
+    if(self->default_constant_IV_size != 8 && self->default_constant_IV_size != 16)
+      BAILWITHERROR(MP4BadDataErr);
     GETBYTES_V(self->default_constant_IV_size, (char *)self->default_constant_IV);
   }
   err = checkFields(self);

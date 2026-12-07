@@ -33,6 +33,9 @@ static MP4Err checkEntry(const ISOCencGroupEntry *entry)
       BAILWITHERROR(MP4BadParamErr);
     if(key->constant_IV_size > SEIG_MAX_CONSTANT_IV_SIZE) BAILWITHERROR(MP4BadParamErr);
     if(!ivIsConstant(key) && key->constant_IV_size != 0) BAILWITHERROR(MP4BadParamErr);
+    if(entry->isProtected && ivIsConstant(key) && key->constant_IV_size != 8 &&
+       key->constant_IV_size != 16)
+      BAILWITHERROR(MP4BadParamErr);
   }
 bail:
   return err;
@@ -137,6 +140,8 @@ MP4Err ISOParseCencGroupEntry(MP4Handle inH, ISOCencGroupEntry *out)
       if(end - p < 1) BAILWITHERROR(MP4BadDataErr);
       key->constant_IV_size = *p++;
       if(key->constant_IV_size > SEIG_MAX_CONSTANT_IV_SIZE || end - p < (long)key->constant_IV_size)
+        BAILWITHERROR(MP4BadDataErr);
+      if(out->isProtected && key->constant_IV_size != 8 && key->constant_IV_size != 16)
         BAILWITHERROR(MP4BadDataErr);
       memcpy(key->constant_IV, p, key->constant_IV_size);
       p += key->constant_IV_size;
