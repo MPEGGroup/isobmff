@@ -791,7 +791,16 @@ static MP4Err parseSai(Cursor *c, u32 param, u32 size, ISOCencSampleInfo *out)
   return c->p == c->end ? MP4NoErr : MP4BadDataErr;
 }
 
-static MP4Err findSai(MP4SampleTableAtomPtr stbl, u32 scheme,
+/* A track can mix layouts (aux_info_type_parameter 0 and 1) across fragments; each sample has its
+   SAI in the pair whose size for it is not zero. */
+static u32 saiSizeOf(MP4SampleAuxiliaryInformationSizesAtomPtr z, u32 sampleNumber)
+{
+  if(z->sample_count < sampleNumber) return 0;
+  if(z->default_sample_info_size) return z->default_sample_info_size;
+  return z->sample_info_sizes ? z->sample_info_sizes[sampleNumber - 1] : 0;
+}
+
+static MP4Err findSai(MP4SampleTableAtomPtr stbl, u32 scheme, u32 sampleNumber,
                       MP4SampleAuxiliaryInformationSizesAtomPtr *saizOut,
                       MP4SampleAuxiliaryInformationOffsetsAtomPtr *saioOut)
 {
@@ -812,13 +821,16 @@ static MP4Err findSai(MP4SampleTableAtomPtr stbl, u32 scheme,
       if(((o->flags & 1) == (z->flags & 1)) && o->aux_info_type == z->aux_info_type &&
          o->aux_info_type_parameter == z->aux_info_type_parameter)
       {
-        *saizOut = z;
-        *saioOut = o;
-        return MP4NoErr;
+        if(*saizOut == NULL || saiSizeOf(z, sampleNumber) != 0)
+        {
+          *saizOut = z;
+          *saioOut = o;
+        }
+        if(saiSizeOf(z, sampleNumber) != 0) return MP4NoErr;
       }
     }
   }
-  return MP4NotFoundErr;
+  return *saizOut ? MP4NoErr : MP4NotFoundErr;
 }
 
 /* SAI stored in a senc box: the saio offset is a file offset into the box's entries. */
@@ -940,7 +952,7 @@ ISOGetSampleEncryption(MP4Media media, u32 sampleNumber, ISOCencSampleInfo *out)
   }
   if(!out->isProtected) goto bail;
 
-  err = findSai(stbl, scheme, &saiz, &saio);
+  err = findSai(stbl, scheme, sampleNumber, &saiz, &saio);
   if(err == MP4NotFoundErr)
   {
     /* No SAI at all: only valid when every key uses a constant IV and there are no subsamples. */

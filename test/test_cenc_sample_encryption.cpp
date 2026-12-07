@@ -666,3 +666,17 @@ TEST_CASE("ISOAddSampleEncryption and the write step reject inconsistent input",
     std::remove("test_cenc_sai_bad.mp4");
   }
 }
+
+TEST_CASE("fragments: a multi-key fragment followed by a single-key fragment", "[cenc][sai]")
+{
+  const std::string path = "test_cenc_sai_mixed_layouts.mp4";
+  const ISOCencKeyInfo a = ivKey(0x0A, 8, 0x11), b = ivKey(0x0B, 8, 0x22);
+  std::vector<std::vector<Sample>> frags(3);
+  frags[0].push_back(Sample(true, {a, b}, {sub(1, 4, 32), sub(2, 2, 64)}));
+  frags[1].push_back(Sample(true, {a}, {sub(1, 3, 48)})); /* version 0, parameter 0 */
+  frags[1].push_back(Sample(true, {ivKey(0x0A, 8, 0x12)}, {sub(1, 1, 16)}));
+  frags[2].push_back(Sample(true, {a, b}, {sub(2, 4, 32)})); /* back to multi-key */
+  writeFragmented(path, a, frags);
+  checkRoundTrip(path, flatten(frags));
+  std::remove(path.c_str());
+}
