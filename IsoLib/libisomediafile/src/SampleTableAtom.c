@@ -878,6 +878,7 @@ MP4Err MP4CreateSampleTableAtom(MP4SampleTableAtomPtr *outAtom)
   self->getCurrentDataReferenceIndex = getCurrentDataReferenceIndex;
   self->extendLastSampleDuration     = extendLastSampleDuration;
   self->addSamples                   = addSamples;
+  self->addAtom                      = addAtom;
   self->setupNew                     = setupNew;
   self->setfieldsize                 = setfieldsize;
   self->getCurrentSampleEntryIndex   = getCurrentSampleEntryIndex;

@@ -2192,7 +2192,7 @@ bail:
 MP4_EXTERN(MP4Err)
 MP4SetupSampleAuxiliaryInformation(MP4Media theMedia, u8 isUsingAuxInfoPropertiesFlag,
                                    u32 aux_info_type, u32 aux_info_type_parameter,
-                                   u8 default_sample_info_size)
+                                   u32 default_sample_info_size)
 {
   MP4Err err;
   MP4MediaAtomPtr mdia;

@@ -155,6 +155,9 @@ enum
   MP4StereoVideoAtomType                       = MP4_FOUR_CHAR_CODE('s', 't', 'v', 'i'),
   MP4CompatibleSchemeTypeAtomType              = MP4_FOUR_CHAR_CODE('c', 's', 'c', 'h'),
   MP4RestrictedSchemeInfoAtomType              = MP4_FOUR_CHAR_CODE('r', 'i', 'n', 'f'),
+  MP4TrackEncryptionAtomType                   = MP4_FOUR_CHAR_CODE('t', 'e', 'n', 'c'),
+  MP4ProtectionSystemSpecificHeaderAtomType    = MP4_FOUR_CHAR_CODE('p', 's', 's', 'h'),
+  MP4SampleEncryptionAtomType                  = MP4_FOUR_CHAR_CODE('s', 'e', 'n', 'c'),
   MP4StereoVideoGroupAtomType                  = MP4_FOUR_CHAR_CODE('s', 't', 'e', 'r'),
   MP4TrackTypeAtomType                         = MP4_FOUR_CHAR_CODE('t', 't', 'y', 'p'),
   MP4RestrictedVideoSampleEntryAtomType        = MP4_FOUR_CHAR_CODE('r', 'e', 's', 'v'),
@@ -689,14 +692,16 @@ typedef struct MP4SampleAuxiliaryInformationSizesAtom
   u32 aux_info_type;
   u32 aux_info_type_parameter;
 
-  u8 default_sample_info_size;
+  u32 default_sample_info_size; /* 8, 16 or 32 bit in the box, by version */
   u32 sample_count;
-  u8 *sample_info_sizes;
+  u32 *sample_info_sizes;
 
   u32 totalSize;
 
   MP4Err (*addSizes)(MP4AtomPtr s, u32 sampleCount, MP4Handle sizesH);
   MP4Err (*mergeSizes)(MP4AtomPtr s, MP4AtomPtr otherSaiz);
+  /* Lowest version (0, 1 or 2) that can hold the sizes; versions 1 and 2 need the 'saie' brand. */
+  u32 (*requiredVersion)(MP4AtomPtr s);
 } MP4SampleAuxiliaryInformationSizesAtom, *MP4SampleAuxiliaryInformationSizesAtomPtr;
 
 typedef struct MP4SampleAuxiliaryInformationOffsetsAtom
@@ -718,6 +723,7 @@ typedef struct MP4SampleAuxiliaryInformationOffsetsAtom
 typedef struct MP4SampleTableAtom
 {
   MP4_BASE_ATOM
+  MP4Err (*addAtom)(struct MP4SampleTableAtom *self, MP4AtomPtr atom);
   MP4Err (*setupNew)(struct MP4SampleTableAtom *self);
   MP4Err (*calculateDuration)(struct MP4SampleTableAtom *self, u32 *outDuration);
   MP4Err (*setSampleEntry)(struct MP4SampleTableAtom *self, MP4AtomPtr entry);
@@ -1531,6 +1537,7 @@ typedef struct MP4TrackFragmentAtom
                                         u32 groupIndex, u32 **outSampleNumbers, u32 *outSampleCnt);
   MP4Err (*getGroupDescription)(struct MP4TrackFragmentAtom *self, u32 theType, u32 index,
                                 MP4Handle theDescription);
+  MP4Err (*addAtom)(struct MP4TrackFragmentAtom *self, MP4AtomPtr atom);
   u32 default_sample_description_index; /* all copied from the matching trex */
   u32 default_sample_duration;
   u32 default_sample_size;
@@ -1545,6 +1552,7 @@ typedef struct MP4TrackFragmentAtom
   MP4LinkedList sampletoGroupList;    /* sample to group maps */
   MP4LinkedList saizList;
   MP4LinkedList saioList;
+  MP4LinkedList sencList; /* SampleEncryptionBox */
 } MP4TrackFragmentAtom, *MP4TrackFragmentAtomPtr;
 
 enum
@@ -1690,6 +1698,68 @@ typedef struct MP4CompatibleSchemeTypeAtom
 
   char *scheme_url;
 } MP4CompatibleSchemeTypeAtom, *MP4CompatibleSchemeTypeAtomPtr;
+
+typedef struct MP4TrackEncryptionAtom
+{
+  MP4_FULL_ATOM
+  u32 default_crypt_byte_block; /* version >= 1 only */
+  u32 default_skip_byte_block;  /* version >= 1 only */
+  u32 default_isProtected;
+  u32 default_Per_Sample_IV_Size;
+  u8 default_KID[16];
+  u32 default_constant_IV_size; /* if isProtected == 1 and Per_Sample_IV_Size == 0 */
+  u8 default_constant_IV[16];
+} MP4TrackEncryptionAtom, *MP4TrackEncryptionAtomPtr;
+
+typedef struct MP4ProtectionSystemSpecificHeaderAtom
+{
+  MP4_FULL_ATOM
+  u8 SystemID[16];
+  u32 KID_count; /* version >= 1 only */
+  u8 *KIDs;      /* KID_count * 16 bytes */
+  u32 DataSize;
+  u8 *Data;
+} MP4ProtectionSystemSpecificHeaderAtom, *MP4ProtectionSystemSpecificHeaderAtomPtr;
+
+typedef struct MP4SencSubsample
+{
+  u32 BytesOfClearData; /* at most 0xFFFF */
+  u32 BytesOfProtectedData;
+  u32 key_index; /* multi_subindex, version 1 only */
+} MP4SencSubsample;
+
+typedef struct MP4SencMultiIV
+{
+  u32 key_index; /* multi_subindex_IV, 1-based */
+  u8 IV[16];
+} MP4SencMultiIV;
+
+/* One CENC SAI entry; version 1 uses multi_IVs, versions 0 and 2 use IV. */
+typedef struct MP4SencSample
+{
+  u8 IV[16];
+  u32 multi_IV_count;
+  MP4SencMultiIV *multi_IVs;
+  u32 subsample_count;
+  MP4SencSubsample *subsamples;
+} MP4SencSample;
+
+typedef struct MP4SampleEncryptionAtom
+{
+  MP4_FULL_ATOM
+  u32 sample_count;       /* number of entries in 'samples' */
+  MP4SencSample *samples; /* NULL until addSample() or decode() */
+  u32 Per_Sample_IV_Size; /* 0, 8 or 16; not stored in the box */
+  u32 use_subsamples;     /* version 0 (flag 0x2) and 2; version 1 always has subsamples */
+  u8 *rawEntries;         /* undecoded payload after parsing, until decode() */
+  u32 rawSize;
+
+  /* Takes ownership of the arrays in 'sample'. */
+  MP4Err (*addSample)(struct MP4SampleEncryptionAtom *self, const MP4SencSample *sample);
+  /* 'senc' is not self-describing: parse first, then decode with tenc/scheme context.
+     useSubsamples only matters for version 2. */
+  MP4Err (*decode)(struct MP4SampleEncryptionAtom *self, u32 perSampleIVSize, u32 useSubsamples);
+} MP4SampleEncryptionAtom, *MP4SampleEncryptionAtomPtr;
 
 typedef struct MP4RestrictedSchemeInfoAtom
 {
@@ -2367,6 +2437,10 @@ MP4Err MP4CreateSchemeInfoAtom(MP4SchemeInfoAtomPtr *outAtom);
 MP4Err MP4CreateRestrictedSchemeInfoAtom(MP4RestrictedSchemeInfoAtomPtr *outAtom);
 MP4Err MP4CreateSchemeTypeAtom(MP4SchemeTypeAtomPtr *outAtom);
 MP4Err MP4CreateCompatibleSchemeTypeAtom(MP4CompatibleSchemeTypeAtomPtr *outAtom);
+MP4Err MP4CreateTrackEncryptionAtom(MP4TrackEncryptionAtomPtr *outAtom);
+MP4Err
+MP4CreateProtectionSystemSpecificHeaderAtom(MP4ProtectionSystemSpecificHeaderAtomPtr *outAtom);
+MP4Err MP4CreateSampleEncryptionAtom(MP4SampleEncryptionAtomPtr *outAtom);
 MP4Err MP4CreateRestrictedVideoSampleEntryAtom(MP4RestrictedVideoSampleEntryAtomPtr *outAtom);
 MP4Err MP4CreateTrackTypeAtom(MP4TrackTypeAtomPtr *outAtom);
 MP4Err MP4CreateStereoVideoAtom(MP4StereoVideoAtomPtr *outAtom);

@@ -35,6 +35,7 @@ static void destroy(MP4AtomPtr s)
   self = (MP4TrackFragmentAtomPtr)s;
   if(self == NULL) BAILWITHERROR(MP4BadParamErr)
   DESTROY_ATOM_LIST_F(atomList);
+  DESTROY_ATOM_LIST_F(sencList);
   DESTROY_ATOM_LIST_F(sampletoGroupList);
   DESTROY_ATOM_LIST_F(groupDescriptionList);
   (self->tfhd)->destroy((MP4AtomPtr)(self->tfhd));
@@ -67,6 +68,9 @@ static MP4Err addAtom(MP4TrackFragmentAtomPtr self, MP4AtomPtr atom)
     break;
   case MP4SampleAuxiliaryInformationOffsetsAtomType:
     err = MP4AddListEntry(atom, self->saioList);
+    break;
+  case MP4SampleEncryptionAtomType:
+    err = MP4AddListEntry(atom, self->sencList);
     break;
   case MP4TrackRunAtomType:
     err = MP4AddListEntry(atom, self->atomList);
@@ -373,6 +377,7 @@ static MP4Err serialize(struct MP4Atom *s, char *buffer)
     SERIALIZE_ATOM(tfdt);
     SERIALIZE_ATOM_LIST(saizList);
     SERIALIZE_ATOM_LIST(saioList);
+    SERIALIZE_ATOM_LIST(sencList);
 
     SERIALIZE_ATOM_LIST(atomList);
     SERIALIZE_ATOM_LIST(groupDescriptionList);
@@ -461,6 +466,7 @@ static MP4Err calculateSize(struct MP4Atom *s)
     ADD_ATOM_SIZE(tfdt);
     ADD_ATOM_LIST_SIZE(saizList);
     ADD_ATOM_LIST_SIZE(saioList);
+    ADD_ATOM_LIST_SIZE(sencList);
     ADD_ATOM_LIST_SIZE(atomList);
     ADD_ATOM_LIST_SIZE(groupDescriptionList);
     ADD_ATOM_LIST_SIZE(sampletoGroupList);
@@ -1024,9 +1030,12 @@ MP4Err MP4CreateTrackFragmentAtom(MP4TrackFragmentAtomPtr *outAtom)
   self->setSampleDependency = setSampleDependency;
 
   self->useSignedCompositionTimeOffsets         = 0;
+  self->addAtom                                 = addAtom;
   self->mergeSampleAuxiliaryInformation         = mergeSampleAuxiliaryInformation;
   self->getSampleAuxiliaryInfoFromTrackFragment = getSampleAuxiliaryInfoFromTrackFragment;
 
+  err = MP4MakeLinkedList(&self->sencList);
+  if(err) goto bail;
   err = MP4MakeLinkedList(&self->saizList);
   if(err) goto bail;
   err = MP4MakeLinkedList(&self->saioList);

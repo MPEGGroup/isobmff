@@ -45,6 +45,7 @@ add_library(
     src/AudioSampleEntryAtom.c
     src/BaseDescriptor.c
     src/BitRateAtom.c
+    src/CencSampleEncryptionGroupEntry.c
     src/ChannelLayoutAtom.c
     src/ChunkOffsetAtom.c
     src/ClockReferenceMediaHeader.c
@@ -158,6 +159,7 @@ add_library(
     src/PCMConfigAtom.c
     src/PrimaryItemAtom.c
     src/ProducerReferenceTimeAtom.c
+    src/ProtectionSystemSpecificHeaderAtom.c
     src/QTMovies.c
     src/RestrictedSchemeInfoAtom.c
     src/RestrictedVideoSampleEntry.c
@@ -165,6 +167,7 @@ add_library(
     src/SampleAuxiliaryInformationSizesAtom.c
     src/SampleDependencyAtom.c
     src/SampleDescriptionAtom.c
+    src/SampleEncryptionAtom.c
     src/SampleGroupDescriptionAtom.c
     src/SampleSizeAtom.c
     src/SampleTableAtom.c
@@ -189,6 +192,7 @@ add_library(
     src/TextMetaSampleEntry.c
     src/TimeToSampleAtom.c
     src/TrackAtom.c
+    src/TrackEncryptionAtom.c
     src/TrackExtendsAtom.c
     src/TrackExtensionPropertiesAtom.c
     src/TrackFragmentAtom.c

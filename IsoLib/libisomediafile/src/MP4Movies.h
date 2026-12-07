@@ -1120,6 +1120,41 @@ extern "C"
    */
   MP4_EXTERN(MP4Err)
   ISOGetGroupDescriptionEntryCount(MP4Media media, u32 groupType, u32 *outEntryCount);
+
+  /** One key of a CencSampleEncryptionInformationGroupEntry ('seig'). */
+  typedef struct ISOCencKeyEntry
+  {
+    u32 Per_Sample_IV_Size; /**< 0, 8 or 16 */
+    u8 KID[16];
+    u32 constant_IV_size; /**< only used, and only present, when Per_Sample_IV_Size is 0 */
+    u8 constant_IV[16];
+  } ISOCencKeyEntry;
+
+  /** CencSampleEncryptionInformationGroupEntry ('seig'), ISO/IEC 23001-7. */
+  typedef struct ISOCencGroupEntry
+  {
+    u32 multi_key_flag; /**< if 0, key_count must be 1 and is not stored */
+    u32 crypt_byte_block;
+    u32 skip_byte_block;
+    u32 isProtected;
+    u32 key_count;
+    ISOCencKeyEntry *keys; /**< key_count entries */
+  } ISOCencGroupEntry;
+
+  /**
+   * @brief Serializes a 'seig' entry into outH, for use with ISOAddGroupDescription().
+   */
+  MP4_EXTERN(MP4Err)
+  ISOSerializeCencGroupEntry(const ISOCencGroupEntry *entry, MP4Handle outH);
+  /**
+   * @brief Parses a 'seig' entry, e.g. from ISOGetGroupDescription(). Bytes after the defined
+   * fields are ignored. Release the result with ISOFreeCencGroupEntry().
+   */
+  MP4_EXTERN(MP4Err)
+  ISOParseCencGroupEntry(MP4Handle inH, ISOCencGroupEntry *out);
+  /** @brief Frees the keys of an entry filled in by ISOParseCencGroupEntry(). */
+  MP4_EXTERN(void)
+  ISOFreeCencGroupEntry(ISOCencGroupEntry *entry);
   /**
    * @brief Set the SampleToGroup mapping type
    *
@@ -1852,7 +1887,7 @@ extern "C"
   MP4_EXTERN(MP4Err)
   MP4SetupSampleAuxiliaryInformation(MP4Media theMedia, u8 isUsingAuxInfoPropertiesFlag,
                                      u32 aux_info_type, u32 aux_info_type_parameter,
-                                     u8 default_sample_info_size);
+                                     u32 default_sample_info_size);
   /**
    * @brief Add sample auxiliary information data for a range of samples.
    *
