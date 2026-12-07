@@ -731,7 +731,10 @@ MP4GetMediaSampleDescription(MP4Media theMedia, u32 index, MP4Handle outDescript
   {
     BAILWITHERROR(MP4BadParamErr);
   }
-  minf = (MP4MediaInformationAtomPtr)((MP4MediaAtomPtr)theMedia)->information;
+  /* while fragmenting, 'information' is the traf and the minf is in true_minf */
+  minf = (MP4MediaInformationAtomPtr)(((MP4MediaAtomPtr)theMedia)->true_minf
+                                        ? ((MP4MediaAtomPtr)theMedia)->true_minf
+                                        : ((MP4MediaAtomPtr)theMedia)->information);
   if(minf == NULL)
   {
     BAILWITHERROR(MP4InvalidMediaErr);

@@ -225,6 +225,7 @@ static MP4Err mdatMoved(MP4AtomPtr s, u64 mdatBase, u64 mdatEnd, s32 mdatOffset)
   MP4SampleAuxiliaryInformationOffsetsAtomPtr self = (MP4SampleAuxiliaryInformationOffsetsAtomPtr)s;
 
   err = MP4NoErr;
+  if(self->offsetsInSenc) return err;
 
   for(j = 0; self->offsets && j < self->entry_count; j++)
   {

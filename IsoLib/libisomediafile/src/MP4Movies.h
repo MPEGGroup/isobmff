@@ -1203,6 +1203,62 @@ extern "C"
   MP4_EXTERN(MP4Err)
   ISOGetIndPSSH(MP4Movie movie, u32 index, u8 systemID[16], u32 *kidCount, MP4Handle kids,
                 MP4Handle data);
+
+  /** One key used by a sample. The KID is a label; the content key itself is never stored. */
+  typedef struct ISOCencKeyInfo
+  {
+    u8 KID[16];
+    u32 perSampleIVSize; /**< 0 (constant IV), 8 or 16 */
+    u8 IV[16];           /**< the first perSampleIVSize bytes are used */
+    u32 constantIVSize;  /**< 8 or 16 when perSampleIVSize is 0 */
+    u8 constantIV[16];
+  } ISOCencKeyInfo;
+
+  /** A run of bytes of a sample: clear bytes followed by protected bytes. */
+  typedef struct ISOCencSubsample
+  {
+    u32 keyIndex;   /**< 1-based index into keys; ignored when protectedBytes is 0 */
+    u32 clearBytes; /**< at most 0xFFFF */
+    u32 protectedBytes;
+  } ISOCencSubsample;
+
+  /**
+   * @brief Encryption metadata of one sample.
+   *
+   * An unprotected sample has isProtected 0 and no keys. A protected sample lists the keys it uses
+   * in keys[] (more than one for a multi-key sample); subsamples refer to them by 1-based index.
+   * A protected sample without subsamples is encrypted as a whole with keys[0].
+   */
+  typedef struct ISOCencSampleInfo
+  {
+    u32 isProtected;
+    u32 keyCount;
+    ISOCencKeyInfo *keys;
+    u32 subsampleCount;
+    ISOCencSubsample *subsamples;
+  } ISOCencSampleInfo;
+
+  /**
+   * @brief Records the encryption metadata of the next sample of the media.
+   *
+   * Call once per sample, in sample order, for every sample of the track (or of the current
+   * fragment), after adding the sample. The library picks the senc version, writes 'seig' groups
+   * where the sample differs from the 'tenc' defaults of its sample entry, and writes 'senc',
+   * 'saiz' and 'saio' with their offsets when the movie or fragment is written. The info is copied.
+   */
+  MP4_EXTERN(MP4Err)
+  ISOAddSampleEncryption(MP4Media media, const ISOCencSampleInfo *info);
+  /**
+   * @brief Gets the effective encryption metadata of a sample of a movie that was read from a file.
+   *
+   * Applies the 'tenc' defaults and any 'seig' override, and reads the sample auxiliary
+   * information through 'saiz' and 'saio' of this track. Release with ISOFreeCencSampleInfo().
+   */
+  MP4_EXTERN(MP4Err)
+  ISOGetSampleEncryption(MP4Media media, u32 sampleNumber, ISOCencSampleInfo *out);
+  /** @brief Frees the arrays of an info filled in by ISOGetSampleEncryption(). */
+  MP4_EXTERN(void)
+  ISOFreeCencSampleInfo(ISOCencSampleInfo *info);
   /**
    * @brief Set the SampleToGroup mapping type
    *

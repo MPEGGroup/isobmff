@@ -1,0 +1,1004 @@
+/**
+ * @file CencSampleEncryption.c
+ * @brief Per-sample encryption metadata (ISO/IEC 23001-7): records it while writing, lays out
+ *        senc/saiz/saio and the seig groups, and reads it back through saiz/saio.
+ */
+
+#include "MP4Movies.h"
+#include "MP4Atoms.h"
+#include "MP4DataHandler.h"
+#include <stdlib.h>
+#include <string.h>
+
+#define SEIG MP4_FOUR_CHAR_CODE('s', 'e', 'i', 'g')
+#define MAX_SUBSAMPLES_V0 0xFFFF
+
+/* ------------------------------------------------------------------------------------------ */
+/* Records                                                                                     */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef struct CencRec
+{
+  ISOCencSampleInfo info;
+  ISOCencTrackDefaults def;
+} CencRec;
+
+typedef struct CencPending
+{
+  CencRec *rec;
+  u32 count;
+  u32 cap;
+  u32 scheme;
+  MP4AtomPtr owner; /* the minf or traf the records belong to */
+} CencPending;
+
+static void freeInfo(ISOCencSampleInfo *info)
+{
+  free(info->keys);
+  free(info->subsamples);
+  memset(info, 0, sizeof(*info));
+}
+
+MP4_EXTERN(void) ISOFreeCencSampleInfo(ISOCencSampleInfo *info)
+{
+  if(info) freeInfo(info);
+}
+
+static void freePending(CencPending *p)
+{
+  u32 i;
+  if(p == NULL) return;
+  for(i = 0; i < p->count; i++)
+    freeInfo(&p->rec[i].info);
+  free(p->rec);
+  free(p);
+}
+
+void MP4CencFreePending(MP4MediaAtomPtr mdia)
+{
+  if(mdia == NULL) return;
+  freePending((CencPending *)mdia->cencPending);
+  mdia->cencPending = NULL;
+}
+
+static int validIV(u32 n) { return n == 0 || n == 8 || n == 16; }
+
+static MP4Err checkInfo(const ISOCencSampleInfo *info)
+{
+  u32 i;
+  if(info == NULL) return MP4BadParamErr;
+  if(info->keyCount > 0 && info->keys == NULL) return MP4BadParamErr;
+  if(info->subsampleCount > 0 && info->subsamples == NULL) return MP4BadParamErr;
+  if(info->isProtected > 1) return MP4BadParamErr;
+  if(!info->isProtected)
+    return (info->keyCount == 0 && info->subsampleCount == 0) ? MP4NoErr : MP4BadParamErr;
+  if(info->keyCount == 0 || info->keyCount > 0xFFFF) return MP4BadParamErr;
+  for(i = 0; i < info->keyCount; i++)
+  {
+    const ISOCencKeyInfo *k = &info->keys[i];
+    if(!validIV(k->perSampleIVSize)) return MP4BadParamErr;
+    if(k->perSampleIVSize == 0 && k->constantIVSize != 8 && k->constantIVSize != 16)
+      return MP4BadParamErr;
+    if(k->perSampleIVSize != 0 && k->constantIVSize != 0) return MP4BadParamErr;
+  }
+  for(i = 0; i < info->subsampleCount; i++)
+  {
+    const ISOCencSubsample *s = &info->subsamples[i];
+    if(s->clearBytes > 0xFFFF) return MP4BadParamErr;
+    if(s->clearBytes == 0 && s->protectedBytes == 0) return MP4BadParamErr;
+    if(s->protectedBytes > 0 && (s->keyIndex == 0 || s->keyIndex > info->keyCount))
+      return MP4BadParamErr;
+  }
+  return MP4NoErr;
+}
+
+static MP4Err copyInfo(ISOCencSampleInfo *dst, const ISOCencSampleInfo *src)
+{
+  memset(dst, 0, sizeof(*dst));
+  dst->isProtected = src->isProtected;
+  if(src->keyCount)
+  {
+    dst->keys = (ISOCencKeyInfo *)malloc(src->keyCount * sizeof(ISOCencKeyInfo));
+    if(dst->keys == NULL) return MP4NoMemoryErr;
+    memcpy(dst->keys, src->keys, src->keyCount * sizeof(ISOCencKeyInfo));
+    dst->keyCount = src->keyCount;
+  }
+  if(src->subsampleCount)
+  {
+    dst->subsamples = (ISOCencSubsample *)malloc(src->subsampleCount * sizeof(ISOCencSubsample));
+    if(dst->subsamples == NULL)
+    {
+      freeInfo(dst);
+      return MP4NoMemoryErr;
+    }
+    memcpy(dst->subsamples, src->subsamples, src->subsampleCount * sizeof(ISOCencSubsample));
+    dst->subsampleCount = src->subsampleCount;
+  }
+  return MP4NoErr;
+}
+
+/* The container samples are currently added to: a traf while fragmenting, else the minf. */
+static MP4Err currentSampleEntryIndex(MP4MediaAtomPtr mdia, u32 *idx)
+{
+  if(mdia->information == NULL) return MP4BadParamErr;
+  if(mdia->information->type == MP4TrackFragmentAtomType)
+  {
+    MP4TrackFragmentAtomPtr traf       = (MP4TrackFragmentAtomPtr)mdia->information;
+    MP4TrackFragmentHeaderAtomPtr tfhd = (MP4TrackFragmentHeaderAtomPtr)traf->tfhd;
+    *idx = tfhd->sample_description_index ? tfhd->sample_description_index
+                                          : traf->default_sample_description_index;
+    if(*idx == 0) *idx = 1;
+  }
+  else
+  {
+    MP4MediaInformationAtomPtr minf = (MP4MediaInformationAtomPtr)mdia->information;
+    MP4SampleTableAtomPtr stbl      = (MP4SampleTableAtomPtr)minf->sampleTable;
+    if(stbl == NULL) return MP4BadParamErr;
+    *idx = stbl->getCurrentSampleEntryIndex(stbl);
+    if(*idx == 0) *idx = 1;
+  }
+  return MP4NoErr;
+}
+
+MP4_EXTERN(MP4Err) ISOAddSampleEncryption(MP4Media media, const ISOCencSampleInfo *info)
+{
+  MP4Err err;
+  MP4MediaAtomPtr mdia = (MP4MediaAtomPtr)media;
+  CencPending *p;
+  MP4Handle entryH = NULL;
+  ISOCencTrackDefaults def;
+  u32 idx, orig, scheme;
+
+  if(mdia == NULL) return MP4BadParamErr;
+  err = checkInfo(info);
+  if(err) return err;
+
+  p = (CencPending *)mdia->cencPending;
+  if(p && p->owner != mdia->information)
+  {
+    /* Records of a container that was never finalized, e.g. samples skipped by the caller. */
+    return MP4BadParamErr;
+  }
+
+  err = currentSampleEntryIndex(mdia, &idx);
+  if(err) return err;
+  err = MP4NewHandle(0, &entryH);
+  if(err) return err;
+  err = MP4GetMediaSampleDescription(media, idx, entryH, NULL);
+  if(err) goto bail;
+  err = ISOGetProtectionInfo(entryH, &orig, &scheme, NULL, &def);
+  if(err == MP4NotFoundErr) err = MP4BadParamErr; /* the sample entry is not protected */
+  if(err) goto bail;
+
+  if(p == NULL)
+  {
+    p = (CencPending *)calloc(1, sizeof(*p));
+    if(p == NULL) BAILWITHERROR(MP4NoMemoryErr);
+    p->owner          = mdia->information;
+    p->scheme         = scheme;
+    mdia->cencPending = p;
+  }
+  if(p->count == p->cap)
+  {
+    u32 cap     = p->cap ? p->cap * 2 : 64;
+    CencRec *nr = (CencRec *)realloc(p->rec, cap * sizeof(CencRec));
+    if(nr == NULL) BAILWITHERROR(MP4NoMemoryErr);
+    p->rec = nr;
+    p->cap = cap;
+  }
+  err = copyInfo(&p->rec[p->count].info, info);
+  if(err) goto bail;
+  p->rec[p->count].def = def;
+  p->count++;
+bail:
+  if(entryH) MP4DisposeHandle(entryH);
+  return err;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Planning                                                                                    */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef enum
+{
+  LAYOUT_V0,
+  LAYOUT_V2,
+  LAYOUT_V1
+} Layout;
+
+static int sameKey(const ISOCencKeyInfo *a, const ISOCencKeyInfo *b)
+{
+  return memcmp(a->KID, b->KID, 16) == 0 && a->perSampleIVSize == b->perSampleIVSize &&
+         a->constantIVSize == b->constantIVSize &&
+         memcmp(a->constantIV, b->constantIV, a->constantIVSize) == 0;
+}
+
+static int sameGroup(const ISOCencSampleInfo *a, const ISOCencSampleInfo *b)
+{
+  u32 i;
+  if(a->isProtected != b->isProtected || a->keyCount != b->keyCount) return 0;
+  for(i = 0; i < a->keyCount; i++)
+    if(!sameKey(&a->keys[i], &b->keys[i])) return 0;
+  return 1;
+}
+
+static int matchesDefault(const CencRec *r)
+{
+  const ISOCencTrackDefaults *d = &r->def;
+  const ISOCencKeyInfo *k;
+  if(!r->info.isProtected) return !d->isProtected;
+  if(!d->isProtected || r->info.keyCount != 1) return 0;
+  k = &r->info.keys[0];
+  return memcmp(k->KID, d->KID, 16) == 0 && k->perSampleIVSize == d->perSampleIVSize &&
+         k->constantIVSize == d->constantIVSize &&
+         memcmp(k->constantIV, d->constantIV, d->constantIVSize) == 0;
+}
+
+static u32 sampleSaiSize(Layout layout, u32 ivSize, int useSub, const ISOCencSampleInfo *s)
+{
+  u32 i, n;
+  if(!s->isProtected && layout != LAYOUT_V0) return 0;
+  if(layout == LAYOUT_V1)
+  {
+    n = 0;
+    for(i = 0; i < s->keyCount; i++)
+      if(s->keys[i].perSampleIVSize) n++;
+    return 2 + n * (2 + ivSize) + 4 + 8 * s->subsampleCount;
+  }
+  return ivSize + (useSub ? 2 + 6 * s->subsampleCount : 0);
+}
+
+static MP4Err serializeSeig(const CencRec *r, MP4Handle h)
+{
+  MP4Err err;
+  ISOCencGroupEntry e;
+  ISOCencKeyEntry zero;
+  ISOCencKeyEntry *keys = NULL;
+  u32 i;
+  memset(&e, 0, sizeof(e));
+  memset(&zero, 0, sizeof(zero));
+  e.crypt_byte_block = r->def.cryptByteBlock;
+  e.skip_byte_block  = r->def.skipByteBlock;
+  e.isProtected      = r->info.isProtected;
+  if(!r->info.isProtected)
+  {
+    e.key_count = 1;
+    e.keys      = &zero;
+  }
+  else
+  {
+    e.multi_key_flag = r->info.keyCount > 1;
+    e.key_count      = r->info.keyCount;
+    keys             = (ISOCencKeyEntry *)calloc(r->info.keyCount, sizeof(*keys));
+    if(keys == NULL) return MP4NoMemoryErr;
+    for(i = 0; i < r->info.keyCount; i++)
+    {
+      keys[i].Per_Sample_IV_Size = r->info.keys[i].perSampleIVSize;
+      memcpy(keys[i].KID, r->info.keys[i].KID, 16);
+      keys[i].constant_IV_size = r->info.keys[i].constantIVSize;
+      memcpy(keys[i].constant_IV, r->info.keys[i].constantIV, r->info.keys[i].constantIVSize);
+    }
+    e.keys = keys;
+  }
+  err = ISOSerializeCencGroupEntry(&e, h);
+  free(keys);
+  return err;
+}
+
+static MP4Err addToContainer(MP4MediaAtomPtr mdia, MP4AtomPtr atom)
+{
+  if(mdia->information->type == MP4TrackFragmentAtomType)
+    return ((MP4TrackFragmentAtomPtr)mdia->information)
+      ->addAtom((MP4TrackFragmentAtomPtr)mdia->information, atom);
+  {
+    MP4MediaInformationAtomPtr minf = (MP4MediaInformationAtomPtr)mdia->information;
+    MP4SampleTableAtomPtr stbl      = (MP4SampleTableAtomPtr)minf->sampleTable;
+    /* stbl->addAtom() would list saiz and saio twice, as typed list entry and as child */
+    if(atom->type == MP4SampleAuxiliaryInformationSizesAtomType)
+      return MP4AddListEntry(atom, stbl->SampleAuxiliaryInformationSizes);
+    if(atom->type == MP4SampleAuxiliaryInformationOffsetsAtomType)
+      return MP4AddListEntry(atom, stbl->SampleAuxiliaryInformationOffsets);
+    return stbl->addAtom(stbl, atom);
+  }
+}
+
+static u32 containerSampleCount(MP4MediaAtomPtr mdia)
+{
+  u32 i, n = 0;
+  if(mdia->information->type == MP4TrackFragmentAtomType)
+  {
+    MP4TrackFragmentAtomPtr traf = (MP4TrackFragmentAtomPtr)mdia->information;
+    for(i = 0; i < traf->atomList->entryCount; i++)
+    {
+      MP4TrackRunAtomPtr trun;
+      if(MP4GetListEntry(traf->atomList, i, (char **)&trun) == MP4NoErr && trun &&
+         trun->type == MP4TrackRunAtomType)
+        n += trun->samplecount;
+    }
+    return n;
+  }
+  {
+    MP4SampleSizeAtomPtr stsz       = NULL;
+    MP4MediaInformationAtomPtr minf = (MP4MediaInformationAtomPtr)mdia->information;
+    MP4SampleTableAtomPtr stbl      = (MP4SampleTableAtomPtr)minf->sampleTable;
+    stsz                            = (MP4SampleSizeAtomPtr)stbl->SampleSize;
+    return stsz ? stsz->sampleCount : 0;
+  }
+}
+
+MP4Err MP4CencFinalizeMedia(MP4MediaAtomPtr mdia)
+{
+  MP4Err err = MP4NoErr;
+  CencPending *p;
+  u32 i, j, n, nGroups = 0, ivSize = 0, scheme;
+  int multi = 0, unprot = 0, large = 0, anyMulti = 0, useSub = 0;
+  u32 firstIv = 0, nIvSizes = 0, ivSeen[3], nNonzero = 0, nonzero = 0;
+  Layout layout;
+  u32 *groupOfRec = NULL, *groupFirst = NULL, *groupIndex = NULL, *sizes = NULL;
+  MP4SampleEncryptionAtomPtr senc                  = NULL;
+  MP4SampleAuxiliaryInformationSizesAtomPtr saiz   = NULL;
+  MP4SampleAuxiliaryInformationOffsetsAtomPtr saio = NULL;
+  MP4Handle h                                      = NULL;
+  u32 total                                        = 0;
+  int typed;
+
+  if(mdia == NULL) return MP4BadParamErr;
+  p = (CencPending *)mdia->cencPending;
+  if(p == NULL) return MP4NoErr;
+  mdia->cencPending = NULL; /* finalize once; on failure the records are dropped */
+  n                 = p->count;
+  scheme            = p->scheme;
+  if(p->owner != mdia->information) BAILWITHERROR(MP4BadParamErr);
+  if(n == 0) goto bail;
+  if(containerSampleCount(mdia) != n) BAILWITHERROR(MP4BadDataErr);
+
+  for(i = 0; i < n; i++)
+  {
+    const ISOCencSampleInfo *s = &p->rec[i].info;
+    if(s->keyCount > 1) anyMulti = 1;
+    if(!s->isProtected) unprot = 1;
+    if(s->subsampleCount > MAX_SUBSAMPLES_V0) large = 1;
+    if(s->subsampleCount) useSub = 1;
+    for(j = 0; j < s->keyCount; j++)
+    {
+      u32 v = s->keys[j].perSampleIVSize;
+      if(v && v != nonzero)
+      {
+        if(nNonzero) BAILWITHERROR(MP4NotImplementedErr); /* one IV size per senc */
+        nonzero  = v;
+        nNonzero = 1;
+      }
+    }
+    if(s->isProtected)
+    {
+      u32 v = s->keys[0].perSampleIVSize, k, seen = 0;
+      for(k = 0; k < nIvSizes; k++)
+        if(ivSeen[k] == v) seen = 1;
+      if(!seen) ivSeen[nIvSizes++] = v;
+      if(nIvSizes == 1) firstIv = v;
+    }
+  }
+  multi  = anyMulti || large || nIvSizes > 1;
+  layout = multi ? LAYOUT_V1 : (unprot ? LAYOUT_V2 : LAYOUT_V0);
+  ivSize = multi ? nonzero : firstIv;
+  typed  = layout == LAYOUT_V1;
+
+  /* seig groups: needed when a sample differs from tenc, and for every sample if any is multi-key
+   */
+  groupOfRec = (u32 *)calloc(n, sizeof(u32));
+  groupFirst = (u32 *)calloc(n, sizeof(u32));
+  groupIndex = (u32 *)calloc(n, sizeof(u32));
+  sizes      = (u32 *)calloc(n, sizeof(u32));
+  if(!groupOfRec || !groupFirst || !groupIndex || !sizes) BAILWITHERROR(MP4NoMemoryErr);
+  for(i = 0; i < n; i++)
+  {
+    u32 g;
+    if(!anyMulti && matchesDefault(&p->rec[i])) continue;
+    for(g = 0; g < nGroups; g++)
+      if(sameGroup(&p->rec[groupFirst[g]].info, &p->rec[i].info)) break;
+    if(g == nGroups) groupFirst[nGroups++] = i;
+    groupOfRec[i] = g + 1;
+  }
+  if(nGroups)
+  {
+    u32 g;
+    err = MP4NewHandle(0, &h);
+    if(err) goto bail;
+    for(g = 0; g < nGroups; g++)
+    {
+      err = serializeSeig(&p->rec[groupFirst[g]], h);
+      if(err) goto bail;
+      err = mdia->addGroupDescription(mdia, SEIG, h, &groupIndex[g]);
+      if(err) goto bail;
+    }
+    MP4DisposeHandle(h);
+    h = NULL;
+    for(i = 0; i < n;)
+    {
+      u32 g = groupOfRec[i], e = i;
+      while(e < n && groupOfRec[e] == g)
+        e++;
+      if(g)
+      {
+        err = mdia->mapSamplestoGroup(mdia, SEIG, groupIndex[g - 1], (s32)i, e - i);
+        if(err) goto bail;
+      }
+      i = e;
+    }
+  }
+
+  /* senc entries and sizes */
+  err = MP4CreateSampleEncryptionAtom(&senc);
+  if(err) goto bail;
+  senc->version            = layout == LAYOUT_V0 ? 0 : (layout == LAYOUT_V2 ? 2 : 1);
+  senc->use_subsamples     = (layout == LAYOUT_V1) ? 1 : useSub;
+  senc->Per_Sample_IV_Size = ivSize;
+  for(i = 0; i < n; i++)
+  {
+    const ISOCencSampleInfo *s = &p->rec[i].info;
+    MP4SencSample smp;
+    memset(&smp, 0, sizeof(smp));
+    sizes[i] = sampleSaiSize(layout, ivSize, senc->use_subsamples, s);
+    total += sizes[i];
+    if(!s->isProtected && layout != LAYOUT_V0) continue;
+    if(layout == LAYOUT_V1)
+    {
+      u32 nIv = 0;
+      for(j = 0; j < s->keyCount; j++)
+        if(s->keys[j].perSampleIVSize) nIv++;
+      smp.multi_IV_count = nIv;
+      if(nIv)
+      {
+        u32 w         = 0;
+        smp.multi_IVs = (MP4SencMultiIV *)calloc(nIv, sizeof(MP4SencMultiIV));
+        if(!smp.multi_IVs) BAILWITHERROR(MP4NoMemoryErr);
+        for(j = 0; j < s->keyCount; j++)
+          if(s->keys[j].perSampleIVSize)
+          {
+            smp.multi_IVs[w].key_index = j + 1;
+            memcpy(smp.multi_IVs[w].IV, s->keys[j].IV, 16);
+            w++;
+          }
+      }
+    }
+    else if(ivSize)
+    {
+      memcpy(smp.IV, s->keys[0].IV, ivSize);
+    }
+    smp.subsample_count = s->subsampleCount;
+    if(s->subsampleCount)
+    {
+      smp.subsamples = (MP4SencSubsample *)calloc(s->subsampleCount, sizeof(MP4SencSubsample));
+      if(!smp.subsamples)
+      {
+        free(smp.multi_IVs);
+        BAILWITHERROR(MP4NoMemoryErr);
+      }
+      for(j = 0; j < s->subsampleCount; j++)
+      {
+        smp.subsamples[j].BytesOfClearData     = s->subsamples[j].clearBytes;
+        smp.subsamples[j].BytesOfProtectedData = s->subsamples[j].protectedBytes;
+        smp.subsamples[j].key_index =
+          s->subsamples[j].protectedBytes ? s->subsamples[j].keyIndex : 1;
+      }
+    }
+    err = senc->addSample(senc, &smp);
+    if(err)
+    {
+      free(smp.multi_IVs);
+      free(smp.subsamples);
+      goto bail;
+    }
+  }
+
+  if(total == 0) goto bail; /* nothing to store: constant IVs and no subsamples */
+
+  err = MP4CreateSampleAuxiliaryInformationSizesAtom(&saiz);
+  if(err) goto bail;
+  err = MP4CreateSampleAuxiliaryInformationOffsetsAtom(&saio);
+  if(err) goto bail;
+  saiz->flags = saio->flags = typed ? 1 : 0;
+  saiz->aux_info_type = saio->aux_info_type = scheme;
+  saiz->aux_info_type_parameter = saio->aux_info_type_parameter = typed ? 1 : 0;
+  {
+    int same = sizes[0] != 0;
+    for(i = 1; i < n; i++)
+      if(sizes[i] != sizes[0]) same = 0;
+    if(same)
+    {
+      saiz->default_sample_info_size = sizes[0];
+      saiz->sample_count             = n;
+    }
+    else
+    {
+      MP4Handle sh = NULL;
+      err          = MP4NewHandle(n * sizeof(u32), &sh);
+      if(err) goto bail;
+      memcpy(*sh, sizes, n * sizeof(u32));
+      err = saiz->addSizes((MP4AtomPtr)saiz, n, sh);
+      MP4DisposeHandle(sh);
+      if(err) goto bail;
+    }
+  }
+  {
+    MP4Handle one = NULL;
+    err           = MP4NewHandle(sizeof(u32), &one);
+    if(err) goto bail;
+    *(u32 *)*one = 0;
+    err          = saio->addOffsets((MP4AtomPtr)saio, 1, one);
+    MP4DisposeHandle(one);
+    if(err) goto bail;
+  }
+  saio->offsetsInSenc = 1;
+  senc->saio          = (MP4AtomPtr)saio;
+
+  /* saiz versions 1 and 2 are signalled by the 'saie' brand */
+  if(saiz->requiredVersion((MP4AtomPtr)saiz) > 0 && mdia->mediaTrack)
+  {
+    MP4PrivateMovieRecordPtr movie = ((MP4TrackAtomPtr)mdia->mediaTrack)->moov;
+    ISOFileTypeAtomPtr ftyp        = movie ? (ISOFileTypeAtomPtr)movie->ftyp : NULL;
+    if(ftyp && ftyp->getStandard(ftyp, MP4_FOUR_CHAR_CODE('s', 'a', 'i', 'e')) == 0)
+    {
+      err = ftyp->addStandard(ftyp, MP4_FOUR_CHAR_CODE('s', 'a', 'i', 'e'));
+      if(err) goto bail;
+    }
+  }
+
+  err  = addToContainer(mdia, (MP4AtomPtr)saiz);
+  saiz = NULL;
+  if(err) goto bail;
+  err = addToContainer(mdia, (MP4AtomPtr)saio);
+  if(err)
+  {
+    senc->saio = NULL;
+    saio       = NULL;
+    goto bail;
+  }
+  saio = NULL;
+  err  = addToContainer(mdia, (MP4AtomPtr)senc);
+  senc = NULL;
+bail:
+  if(h) MP4DisposeHandle(h);
+  if(senc) ((MP4AtomPtr)senc)->destroy((MP4AtomPtr)senc);
+  if(saiz) ((MP4AtomPtr)saiz)->destroy((MP4AtomPtr)saiz);
+  if(saio) ((MP4AtomPtr)saio)->destroy((MP4AtomPtr)saio);
+  free(groupOfRec);
+  free(groupFirst);
+  free(groupIndex);
+  free(sizes);
+  freePending(p);
+  return err;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Offset layout                                                                               */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef struct SencRef
+{
+  MP4SampleEncryptionAtomPtr senc;
+} SencRef;
+
+static void collectSencFromList(MP4LinkedList list, SencRef *out, u32 *count, u32 max)
+{
+  u32 i, n = 0;
+  if(list == NULL) return;
+  MP4GetListEntryCount(list, &n);
+  for(i = 0; i < n; i++)
+  {
+    MP4AtomPtr a;
+    if(MP4GetListEntry(list, i, (char **)&a) != MP4NoErr) continue;
+    if(a->type == MP4SampleEncryptionAtomType && ((MP4SampleEncryptionAtomPtr)a)->saio &&
+       *count < max)
+      out[(*count)++].senc = (MP4SampleEncryptionAtomPtr)a;
+  }
+}
+
+static void collectTrafSenc(MP4AtomPtr traf, SencRef *out, u32 *count, u32 max)
+{
+  collectSencFromList(((MP4TrackFragmentAtomPtr)traf)->sencList, out, count, max);
+}
+
+static u32 collectSenc(MP4AtomPtr root, SencRef *out, u32 max)
+{
+  u32 i, count = 0;
+  if(root->type == MP4MovieFragmentAtomType)
+  {
+    MP4MovieFragmentAtomPtr moof = (MP4MovieFragmentAtomPtr)root;
+    for(i = 0; i < moof->atomList->entryCount; i++)
+    {
+      MP4AtomPtr a;
+      if(MP4GetListEntry(moof->atomList, i, (char **)&a) == MP4NoErr &&
+         a->type == MP4TrackFragmentAtomType)
+        collectTrafSenc(a, out, &count, max);
+    }
+  }
+  else if(root->type == MP4MovieAtomType)
+  {
+    MP4MovieAtomPtr moov = (MP4MovieAtomPtr)root;
+    for(i = 0; i < moov->trackList->entryCount; i++)
+    {
+      MP4TrackAtomPtr trak;
+      MP4MediaAtomPtr mdia;
+      MP4MediaInformationAtomPtr minf;
+      MP4SampleTableAtomPtr stbl;
+      if(MP4GetListEntry(moov->trackList, i, (char **)&trak) != MP4NoErr || !trak ||
+         !trak->trackMedia)
+        continue;
+      mdia = (MP4MediaAtomPtr)trak->trackMedia;
+      minf = (MP4MediaInformationAtomPtr)(mdia->true_minf ? mdia->true_minf : mdia->information);
+      if(!minf || minf->type != MP4MediaInformationAtomType) continue;
+      stbl = (MP4SampleTableAtomPtr)minf->sampleTable;
+      if(stbl) collectSencFromList(stbl->atomList, out, &count, max);
+    }
+  }
+  return count;
+}
+
+MP4Err MP4CencLayoutOffsets(MP4AtomPtr root, u64 base, int *sizeChanged)
+{
+  MP4Err err = MP4NoErr;
+  SencRef refs[64];
+  char *scratch = NULL;
+  u32 n, i;
+
+  *sizeChanged = 0;
+  n            = collectSenc(root, refs, 64);
+  if(n == 0) return MP4NoErr;
+  scratch = (char *)malloc(root->size ? (size_t)root->size : 1);
+  if(scratch == NULL) return MP4NoMemoryErr;
+  err = root->serialize(root, scratch);
+  if(err) goto bail;
+  for(i = 0; i < n; i++)
+  {
+    MP4SampleEncryptionAtomPtr senc = refs[i].senc;
+    MP4SampleAuxiliaryInformationOffsetsAtomPtr saio =
+      (MP4SampleAuxiliaryInformationOffsetsAtomPtr)senc->saio;
+    u32 oldVersion = saio->version;
+    /* the entries follow the full-box header (12 bytes) and sample_count */
+    saio->additionalOffset = base + (u64)(senc->serializedAt - scratch) + 16;
+    err                    = ((MP4AtomPtr)saio)->calculateSize((MP4AtomPtr)saio);
+    if(err) goto bail;
+    if(saio->version != oldVersion) *sizeChanged = 1;
+  }
+bail:
+  free(scratch);
+  return err;
+}
+
+/* Finalizes the pending records of every media of the movie, then lays out the offsets. */
+MP4Err MP4CencPrepareWrite(MP4AtomPtr trueMoov, MP4AtomPtr root, u64 base)
+{
+  MP4Err err = MP4NoErr;
+  u32 i;
+  int changed, iter = 0;
+  if(trueMoov && trueMoov->type == MP4MovieAtomType)
+  {
+    MP4MovieAtomPtr moov = (MP4MovieAtomPtr)trueMoov;
+    for(i = 0; i < moov->trackList->entryCount; i++)
+    {
+      MP4TrackAtomPtr trak;
+      err = MP4GetListEntry(moov->trackList, i, (char **)&trak);
+      if(err) return err;
+      if(trak && trak->trackMedia)
+      {
+        err = MP4CencFinalizeMedia((MP4MediaAtomPtr)trak->trackMedia);
+        if(err) return err;
+      }
+    }
+  }
+  if(root == NULL) return MP4NoErr;
+  do
+  {
+    err = root->calculateSize(root);
+    if(err) return err;
+    err = MP4CencLayoutOffsets(root, base, &changed);
+    if(err) return err;
+  } while(changed && ++iter < 4);
+  return changed ? MP4InvalidMediaErr : MP4NoErr;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Reading                                                                                     */
+/* ------------------------------------------------------------------------------------------ */
+
+static int isCencScheme(u32 t)
+{
+  return t == MP4_FOUR_CHAR_CODE('c', 'e', 'n', 'c') ||
+         t == MP4_FOUR_CHAR_CODE('c', 'e', 'n', 's') ||
+         t == MP4_FOUR_CHAR_CODE('c', 'b', 'c', '1') || t == MP4_FOUR_CHAR_CODE('c', 'b', 'c', 's');
+}
+
+typedef struct Cursor
+{
+  const u8 *p;
+  const u8 *end;
+} Cursor;
+
+static MP4Err rd(Cursor *c, u32 n, u32 *out)
+{
+  u32 v = 0, i;
+  if((u32)(c->end - c->p) < n) return MP4BadDataErr;
+  for(i = 0; i < n; i++)
+    v = (v << 8) | *c->p++;
+  *out = v;
+  return MP4NoErr;
+}
+
+static MP4Err parseSai(Cursor *c, u32 param, u32 size, ISOCencSampleInfo *out)
+{
+  MP4Err err;
+  u32 i, v, n;
+  if(param == 0)
+  {
+    u32 ivSize = out->keys[0].perSampleIVSize;
+    if(size < ivSize) return MP4BadDataErr;
+    if((u32)(c->end - c->p) < ivSize) return MP4BadDataErr;
+    if(ivSize) memcpy(out->keys[0].IV, c->p, ivSize);
+    c->p += ivSize;
+    if(size > ivSize)
+    {
+      err = rd(c, 2, &n);
+      if(err) return err;
+      if(n > (u32)(c->end - c->p) / 6) return MP4BadDataErr;
+      out->subsamples = (ISOCencSubsample *)calloc(n ? n : 1, sizeof(ISOCencSubsample));
+      if(!out->subsamples) return MP4NoMemoryErr;
+      out->subsampleCount = n;
+      for(i = 0; i < n; i++)
+      {
+        out->subsamples[i].keyIndex = 1;
+        err                         = rd(c, 2, &out->subsamples[i].clearBytes);
+        if(err) return err;
+        err = rd(c, 4, &out->subsamples[i].protectedBytes);
+        if(err) return err;
+      }
+    }
+  }
+  else
+  {
+    err = rd(c, 2, &n);
+    if(err) return err;
+    for(i = 0; i < n; i++)
+    {
+      ISOCencKeyInfo *k;
+      err = rd(c, 2, &v);
+      if(err) return err;
+      if(v == 0 || v > out->keyCount) return MP4BadDataErr;
+      k = &out->keys[v - 1];
+      if(k->perSampleIVSize == 0) return MP4BadDataErr; /* constant-IV keys are not listed */
+      if((u32)(c->end - c->p) < k->perSampleIVSize) return MP4BadDataErr;
+      memcpy(k->IV, c->p, k->perSampleIVSize);
+      c->p += k->perSampleIVSize;
+    }
+    err = rd(c, 4, &n);
+    if(err) return err;
+    if(n > (u32)(c->end - c->p) / 8) return MP4BadDataErr;
+    out->subsamples = (ISOCencSubsample *)calloc(n ? n : 1, sizeof(ISOCencSubsample));
+    if(!out->subsamples) return MP4NoMemoryErr;
+    out->subsampleCount = n;
+    for(i = 0; i < n; i++)
+    {
+      err = rd(c, 2, &v);
+      if(err) return err;
+      if(v == 0 || v > out->keyCount) return MP4BadDataErr;
+      out->subsamples[i].keyIndex = v;
+      err                         = rd(c, 2, &out->subsamples[i].clearBytes);
+      if(err) return err;
+      err = rd(c, 4, &out->subsamples[i].protectedBytes);
+      if(err) return err;
+    }
+  }
+  return c->p == c->end ? MP4NoErr : MP4BadDataErr;
+}
+
+static MP4Err findSai(MP4SampleTableAtomPtr stbl, u32 scheme,
+                      MP4SampleAuxiliaryInformationSizesAtomPtr *saizOut,
+                      MP4SampleAuxiliaryInformationOffsetsAtomPtr *saioOut)
+{
+  u32 i;
+  *saizOut = NULL;
+  *saioOut = NULL;
+  for(i = 0; i < stbl->SampleAuxiliaryInformationSizes->entryCount; i++)
+  {
+    MP4SampleAuxiliaryInformationSizesAtomPtr z;
+    u32 j;
+    if(MP4GetListEntry(stbl->SampleAuxiliaryInformationSizes, i, (char **)&z)) continue;
+    if(z->aux_info_type_parameter > 1) continue;
+    if((z->flags & 1) && z->aux_info_type != scheme && !isCencScheme(z->aux_info_type)) continue;
+    for(j = 0; j < stbl->SampleAuxiliaryInformationOffsets->entryCount; j++)
+    {
+      MP4SampleAuxiliaryInformationOffsetsAtomPtr o;
+      if(MP4GetListEntry(stbl->SampleAuxiliaryInformationOffsets, j, (char **)&o)) continue;
+      if(((o->flags & 1) == (z->flags & 1)) && o->aux_info_type == z->aux_info_type &&
+         o->aux_info_type_parameter == z->aux_info_type_parameter)
+      {
+        *saizOut = z;
+        *saioOut = o;
+        return MP4NoErr;
+      }
+    }
+  }
+  return MP4NotFoundErr;
+}
+
+/* SAI stored in a senc box: the saio offset is a file offset into the box's entries. */
+static int copyFromList(MP4LinkedList list, u64 offset, u32 size, char *dst)
+{
+  u32 i, n = 0;
+  if(list == NULL) return 0;
+  MP4GetListEntryCount(list, &n);
+  for(i = 0; i < n; i++)
+  {
+    MP4SampleEncryptionAtomPtr senc;
+    u64 start;
+    if(MP4GetListEntry(list, i, (char **)&senc) != MP4NoErr ||
+       senc->type != MP4SampleEncryptionAtomType || senc->rawEntries == NULL)
+      continue;
+    start = senc->streamOffset + 16; /* base header, version/flags and sample_count */
+    if(offset >= start && offset + size <= start + senc->rawSize)
+    {
+      memcpy(dst, senc->rawEntries + (offset - start), size);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int copyFromSenc(MP4SampleTableAtomPtr stbl, u64 offset, u32 size, char *dst)
+{
+  return copyFromList(stbl->atomList, offset, size, dst) ||
+         copyFromList(stbl->sencSources, offset, size, dst);
+}
+
+MP4_EXTERN(MP4Err)
+ISOGetSampleEncryption(MP4Media media, u32 sampleNumber, ISOCencSampleInfo *out)
+{
+  MP4Err err;
+  MP4MediaAtomPtr mdia = (MP4MediaAtomPtr)media;
+  MP4MediaInformationAtomPtr minf;
+  MP4SampleTableAtomPtr stbl;
+  MP4SampleToChunkAtomPtr stsc;
+  MP4SampleAuxiliaryInformationSizesAtomPtr saiz;
+  MP4SampleAuxiliaryInformationOffsetsAtomPtr saio;
+  MP4DataHandlerPtr dhlr;
+  MP4Handle entryH = NULL, grpH = NULL, saiH = NULL;
+  ISOCencTrackDefaults def;
+  ISOCencGroupEntry grp;
+  u32 chunk, sdIdx, first, dri, orig, scheme, gidx = 0, i, size, param;
+  u64 offset;
+  int haveGrp = 0;
+  Cursor cur;
+
+  if(mdia == NULL || out == NULL || sampleNumber == 0) return MP4BadParamErr;
+  memset(out, 0, sizeof(*out));
+  memset(&grp, 0, sizeof(grp));
+
+  minf = (MP4MediaInformationAtomPtr)(mdia->true_minf ? mdia->true_minf : mdia->information);
+  if(minf == NULL || minf->type != MP4MediaInformationAtomType) return MP4BadParamErr;
+  stbl = (MP4SampleTableAtomPtr)minf->sampleTable;
+  stsc = stbl ? (MP4SampleToChunkAtomPtr)stbl->SampleToChunk : NULL;
+  if(stsc == NULL) return MP4InvalidMediaErr;
+
+  err = stsc->lookupSample(stbl->SampleToChunk, sampleNumber, &chunk, &sdIdx, &first);
+  if(err) return err;
+  err = MP4NewHandle(0, &entryH);
+  if(err) return err;
+  err = MP4GetMediaSampleDescription(media, sdIdx, entryH, &dri);
+  if(err) goto bail;
+  err = ISOGetProtectionInfo(entryH, &orig, &scheme, NULL, &def);
+  if(err == MP4NotFoundErr) /* an unprotected entry */
+  {
+    err = MP4NoErr;
+    goto bail;
+  }
+  if(err) goto bail;
+
+  /* sample group override */
+  err = MP4NewHandle(0, &grpH);
+  if(err) goto bail;
+  if(ISOGetSampletoGroupMap(media, SEIG, sampleNumber, &gidx) != MP4NoErr) gidx = 0;
+  if(gidx)
+  {
+    err = ISOGetGroupDescription(media, SEIG, gidx, grpH);
+    if(err) goto bail;
+    err = ISOParseCencGroupEntry(grpH, &grp);
+    if(err) goto bail;
+    haveGrp = 1;
+  }
+
+  if(haveGrp)
+  {
+    out->isProtected = grp.isProtected;
+    if(grp.isProtected)
+    {
+      out->keys =
+        (ISOCencKeyInfo *)calloc(grp.key_count ? grp.key_count : 1, sizeof(ISOCencKeyInfo));
+      if(!out->keys) BAILWITHERROR(MP4NoMemoryErr);
+      out->keyCount = grp.key_count;
+      for(i = 0; i < grp.key_count; i++)
+      {
+        memcpy(out->keys[i].KID, grp.keys[i].KID, 16);
+        out->keys[i].perSampleIVSize = grp.keys[i].Per_Sample_IV_Size;
+        out->keys[i].constantIVSize  = grp.keys[i].constant_IV_size;
+        memcpy(out->keys[i].constantIV, grp.keys[i].constant_IV, 16);
+      }
+    }
+  }
+  else
+  {
+    out->isProtected = def.isProtected;
+    if(def.isProtected)
+    {
+      out->keys = (ISOCencKeyInfo *)calloc(1, sizeof(ISOCencKeyInfo));
+      if(!out->keys) BAILWITHERROR(MP4NoMemoryErr);
+      out->keyCount = 1;
+      memcpy(out->keys[0].KID, def.KID, 16);
+      out->keys[0].perSampleIVSize = def.perSampleIVSize;
+      out->keys[0].constantIVSize  = def.constantIVSize;
+      memcpy(out->keys[0].constantIV, def.constantIV, 16);
+    }
+  }
+  if(!out->isProtected) goto bail;
+
+  err = findSai(stbl, scheme, &saiz, &saio);
+  if(err == MP4NotFoundErr)
+  {
+    /* No SAI at all: only valid when every key uses a constant IV and there are no subsamples. */
+    err = MP4NoErr;
+    for(i = 0; i < out->keyCount; i++)
+      if(out->keys[i].perSampleIVSize != 0) BAILWITHERROR(MP4BadDataErr);
+    goto bail;
+  }
+  if(err) goto bail;
+  param = saiz->aux_info_type_parameter;
+  if(saiz->sample_count < sampleNumber) BAILWITHERROR(MP4BadDataErr);
+
+  size = saiz->default_sample_info_size;
+  if(size == 0)
+  {
+    if(saiz->sample_info_sizes == NULL) BAILWITHERROR(MP4BadDataErr);
+    size = saiz->sample_info_sizes[sampleNumber - 1];
+  }
+  if(size == 0)
+  {
+    for(i = 0; i < out->keyCount; i++)
+      if(out->keys[i].perSampleIVSize != 0) BAILWITHERROR(MP4BadDataErr);
+    goto bail;
+  }
+
+  if(saio->entry_count == saiz->sample_count) offset = saio->offsets[sampleNumber - 1];
+  else if(saio->entry_count == 1)
+  {
+    /* one contiguous run: add the sizes of the preceding samples */
+    u32 k;
+    offset = saio->offsets[0];
+    for(k = 0; k + 1 < sampleNumber; k++)
+      offset += saiz->default_sample_info_size ? saiz->default_sample_info_size
+                                               : saiz->sample_info_sizes[k];
+  }
+  else
+    BAILWITHERROR(MP4BadDataErr);
+
+  err = MP4NewHandle(size, &saiH);
+  if(err) goto bail;
+  if(!copyFromSenc(stbl, offset, size, *saiH))
+  {
+    err = minf->openDataHandler((MP4AtomPtr)minf, dri);
+    if(err) goto bail;
+    dhlr = (MP4DataHandlerPtr)minf->dataHandler;
+    if(dhlr == NULL) BAILWITHERROR(MP4BadParamErr);
+    err = dhlr->copyData(dhlr, offset, *saiH, size);
+    if(err) goto bail;
+  }
+  cur.p   = (const u8 *)*saiH;
+  cur.end = cur.p + size;
+  if(param == 0 && out->keyCount != 1) BAILWITHERROR(MP4BadDataErr);
+  err = parseSai(&cur, param, size, out);
+bail:
+  if(haveGrp) ISOFreeCencGroupEntry(&grp);
+  if(entryH) MP4DisposeHandle(entryH);
+  if(grpH) MP4DisposeHandle(grpH);
+  if(saiH) MP4DisposeHandle(saiH);
+  if(err) freeInfo(out);
+  return err;
+}

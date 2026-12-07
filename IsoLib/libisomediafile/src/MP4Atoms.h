@@ -495,6 +495,7 @@ typedef struct MP4MediaAtom
   MP4LinkedList atomList;
   MP4AtomPtr true_minf;
   sampleToGroupType_t sampleToGroupType;
+  void *cencPending; /* ISOAddSampleEncryption() records not yet written to senc/saiz/saio */
 } MP4MediaAtom, *MP4MediaAtomPtr;
 
 typedef struct MP4MediaHeaderAtom
@@ -715,6 +716,7 @@ typedef struct MP4SampleAuxiliaryInformationOffsetsAtom
 
   u64 additionalOffset;
   u64 totalOffset;
+  u32 offsetsInSenc; /* the offset is laid out when the file is written, not an mdat offset */
   MP4Err (*addOffsets)(MP4AtomPtr s, u32 entryCount, MP4Handle sizesH);
   MP4Err (*mdatMoved)(MP4AtomPtr s, u64 mdatBase, u64 mdatEnd, s32 mdatOffset);
   MP4Err (*mergeOffsets)(MP4AtomPtr s, MP4AtomPtr otherSaio, u64 baseOffset);
@@ -777,6 +779,7 @@ typedef struct MP4SampleTableAtom
 
   MP4LinkedList SampleAuxiliaryInformationSizes;
   MP4LinkedList SampleAuxiliaryInformationOffsets;
+  MP4LinkedList sencSources; /* senc boxes of merged fragments, kept for reading SAI; not written */
 
   MP4LinkedList groupDescriptionList;
   MP4LinkedList sampletoGroupList;
@@ -1753,6 +1756,8 @@ typedef struct MP4SampleEncryptionAtom
   u32 use_subsamples;     /* version 0 (flag 0x2) and 2; version 1 always has subsamples */
   u8 *rawEntries;         /* undecoded payload after parsing, until decode() */
   u32 rawSize;
+  char *serializedAt; /* where serialize() last wrote the box; for offset layout only */
+  MP4AtomPtr saio;    /* the 'saio' that points at this box's entries, not owned */
 
   /* Takes ownership of the arrays in 'sample'. */
   MP4Err (*addSample)(struct MP4SampleEncryptionAtom *self, const MP4SencSample *sample);
@@ -2441,6 +2446,12 @@ MP4Err MP4CreateTrackEncryptionAtom(MP4TrackEncryptionAtomPtr *outAtom);
 MP4Err
 MP4CreateProtectionSystemSpecificHeaderAtom(MP4ProtectionSystemSpecificHeaderAtomPtr *outAtom);
 MP4Err MP4CreateSampleEncryptionAtom(MP4SampleEncryptionAtomPtr *outAtom);
+
+/* CencSampleEncryption.c */
+MP4Err MP4CencFinalizeMedia(MP4MediaAtomPtr mdia);
+void MP4CencFreePending(MP4MediaAtomPtr mdia);
+MP4Err MP4CencLayoutOffsets(MP4AtomPtr root, u64 base, int *sizeChanged);
+MP4Err MP4CencPrepareWrite(MP4AtomPtr trueMoov, MP4AtomPtr root, u64 base);
 MP4Err MP4CreateRestrictedVideoSampleEntryAtom(MP4RestrictedVideoSampleEntryAtomPtr *outAtom);
 MP4Err MP4CreateTrackTypeAtom(MP4TrackTypeAtomPtr *outAtom);
 MP4Err MP4CreateStereoVideoAtom(MP4StereoVideoAtomPtr *outAtom);

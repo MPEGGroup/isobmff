@@ -41,6 +41,7 @@ static void destroy(MP4AtomPtr s)
   err  = MP4NoErr;
   self = (MP4MediaAtomPtr)s;
   if(self == NULL) BAILWITHERROR(MP4BadParamErr)
+  MP4CencFreePending(self);
   DESTROY_ATOM_LIST
 
   if(self->super) self->super->destroy(s);
@@ -212,10 +213,13 @@ bail:
 
 static MP4Err settrackfragment(struct MP4MediaAtom *self, MP4AtomPtr fragment)
 {
+  MP4Err err;
   MP4MediaInformationAtomPtr minf;
   MP4SampleTableAtomPtr stbl;
   MP4TrackFragmentAtomPtr traf;
 
+  err = MP4CencFinalizeMedia(self);
+  if(err) return err;
   if(self->true_minf == NULL) self->true_minf = self->information;
   self->information = fragment;
 

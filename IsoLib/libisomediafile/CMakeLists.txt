@@ -194,6 +194,7 @@ add_library(
     src/TrackAtom.c
     src/TrackEncryptionAtom.c
     src/CencProtection.c
+    src/CencSampleEncryption.c
     src/TrackExtendsAtom.c
     src/TrackExtensionPropertiesAtom.c
     src/TrackFragmentAtom.c

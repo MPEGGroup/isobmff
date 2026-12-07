@@ -116,7 +116,8 @@ static MP4Err serialize(struct MP4Atom *s, char *buffer)
 
   err = checkAtom(self);
   if(err) goto bail;
-  err = MP4SerializeCommonFullAtomFields((MP4FullAtomPtr)s, buffer);
+  self->serializedAt = buffer;
+  err                = MP4SerializeCommonFullAtomFields((MP4FullAtomPtr)s, buffer);
   if(err) goto bail;
   buffer += self->bytesWritten;
 

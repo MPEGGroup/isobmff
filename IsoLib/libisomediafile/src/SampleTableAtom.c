@@ -36,6 +36,7 @@ static void destroy(MP4AtomPtr s)
   self = (MP4SampleTableAtomPtr)s;
   if(self == NULL) BAILWITHERROR(MP4BadParamErr)
   DESTROY_ATOM_LIST
+  DESTROY_ATOM_LIST_F(sencSources);
 
   err = MP4DeleteLinkedList(self->groupDescriptionList);
   if(err) goto bail;
@@ -907,6 +908,8 @@ MP4Err MP4CreateSampleTableAtom(MP4SampleTableAtomPtr *outAtom)
   err = MP4MakeLinkedList(&(self->SampleAuxiliaryInformationSizes));
   if(err) goto bail;
   err = MP4MakeLinkedList(&(self->SampleAuxiliaryInformationOffsets));
+  if(err) goto bail;
+  err = MP4MakeLinkedList(&(self->sencSources));
   if(err) goto bail;
 
   *outAtom = self;
