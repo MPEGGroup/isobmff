@@ -395,6 +395,18 @@ static MP4Err addToContainer(MP4MediaAtomPtr mdia, MP4AtomPtr atom, int *taken)
     *taken = err == MP4NoErr; /* the list entry is added last, a failure stores nothing */
     return err;
   }
+  /* ISO/IEC 23001-7: the senc of a flat file is a child of the trak */
+  if(atom->type == MP4SampleEncryptionAtomType)
+  {
+    MP4TrackAtomPtr trak = (MP4TrackAtomPtr)mdia->mediaTrack;
+    u32 before = 0, after = 0;
+    if(trak == NULL) return MP4BadParamErr;
+    MP4GetListEntryCount(trak->atomList, &before);
+    err = trak->addAtom(trak, atom);
+    MP4GetListEntryCount(trak->atomList, &after);
+    *taken = after > before; /* addAtom() lists the box first */
+    return err;
+  }
   {
     MP4MediaInformationAtomPtr minf = (MP4MediaInformationAtomPtr)mdia->information;
     MP4SampleTableAtomPtr stbl      = (MP4SampleTableAtomPtr)minf->sampleTable;
@@ -786,17 +798,8 @@ static u32 collectSenc(MP4AtomPtr root, SencRef *out, u32 max)
     for(i = 0; i < moov->trackList->entryCount; i++)
     {
       MP4TrackAtomPtr trak;
-      MP4MediaAtomPtr mdia;
-      MP4MediaInformationAtomPtr minf;
-      MP4SampleTableAtomPtr stbl;
-      if(MP4GetListEntry(moov->trackList, i, (char **)&trak) != MP4NoErr || !trak ||
-         !trak->trackMedia)
-        continue;
-      mdia = (MP4MediaAtomPtr)trak->trackMedia;
-      minf = (MP4MediaInformationAtomPtr)(mdia->true_minf ? mdia->true_minf : mdia->information);
-      if(!minf || minf->type != MP4MediaInformationAtomType) continue;
-      stbl = (MP4SampleTableAtomPtr)minf->sampleTable;
-      if(stbl) collectSencFromList(stbl->atomList, out, &count, max);
+      if(MP4GetListEntry(moov->trackList, i, (char **)&trak) == MP4NoErr && trak)
+        collectSencFromList(trak->atomList, out, &count, max);
     }
   }
   return count;
@@ -1052,19 +1055,20 @@ static u32 collectSencsFrom(MP4LinkedList list, MP4SampleEncryptionAtomPtr *out)
    sample: a sorted array makes that O(log F) instead of walking linked lists (O(F^2) with
    MP4GetListEntry(), per sample). The array is built on first use; movies read from a file do not
    change afterwards. */
-static int copyFromSenc(MP4SampleTableAtomPtr stbl, u64 offset, u32 size, char *dst)
+static int copyFromSenc(MP4SampleTableAtomPtr stbl, MP4TrackAtomPtr trak, u64 offset, u32 size,
+                        char *dst)
 {
   MP4SampleEncryptionAtomPtr *idx = (MP4SampleEncryptionAtomPtr *)stbl->sencIndex;
   u32 lo, hi;
   if(idx == NULL)
   {
-    u32 n = collectSencsFrom(stbl->atomList, NULL) + collectSencsFrom(stbl->sencSources, NULL);
+    u32 n = (trak ? collectSencsFrom(trak->atomList, NULL) : 0) + collectSencsFrom(stbl->sencSources, NULL);
     if(n == 0) return 0;
     idx = (MP4SampleEncryptionAtomPtr *)malloc(n * sizeof(*idx));
     if(idx == NULL)
-      return copyFromList(stbl->atomList, offset, size, dst) ||
+      return (trak && copyFromList(trak->atomList, offset, size, dst)) ||
              copyFromList(stbl->sencSources, offset, size, dst);
-    n = collectSencsFrom(stbl->atomList, idx);
+    n = trak ? collectSencsFrom(trak->atomList, idx) : 0;
     n += collectSencsFrom(stbl->sencSources, idx + n);
     qsort(idx, n, sizeof(*idx), cmpSencByOffset);
     stbl->sencIndex      = idx;
@@ -1242,7 +1246,7 @@ ISOGetSampleEncryption(MP4Media media, u32 sampleNumber, ISOCencSampleInfo *out)
 
   err = MP4NewHandle(size, &saiH);
   if(err) goto bail;
-  if(!copyFromSenc(stbl, offset, size, *saiH))
+  if(!copyFromSenc(stbl, (MP4TrackAtomPtr)mdia->mediaTrack, offset, size, *saiH))
   {
     err = minf->openDataHandler((MP4AtomPtr)minf, dri);
     if(err) goto bail;
