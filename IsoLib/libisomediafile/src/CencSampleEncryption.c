@@ -30,6 +30,12 @@ typedef struct CencPending
   u32 cap;
   u32 scheme;
   MP4AtomPtr owner; /* the minf or traf the records belong to */
+  /* tenc defaults of the last sample entry seen, so that ISOAddSampleEncryption() does not parse
+     the sample entry again for every sample */
+  u32 cachedIdx; /* 0: nothing cached */
+  u32 cachedScheme;
+  int cachedClear; /* the cached entry is not protected */
+  ISOCencTrackDefaults cachedDef;
 } CencPending;
 
 static void freeInfo(ISOCencSampleInfo *info)
@@ -172,6 +178,7 @@ MP4_EXTERN(MP4Err) ISOAddSampleEncryption(MP4Media media, const ISOCencSampleInf
   MP4Handle entryH = NULL;
   ISOCencTrackDefaults def;
   u32 idx, orig, scheme;
+  int clear = 0;
 
   if(mdia == NULL) return MP4BadParamErr;
   err = checkInfo(info);
@@ -186,25 +193,43 @@ MP4_EXTERN(MP4Err) ISOAddSampleEncryption(MP4Media media, const ISOCencSampleInf
 
   err = currentSampleEntryIndex(mdia, &idx);
   if(err) return err;
-  err = MP4NewHandle(0, &entryH);
-  if(err) return err;
-  err = MP4GetMediaSampleDescription(media, idx, entryH, NULL);
-  if(err) goto bail;
-  err = ISOGetProtectionInfo(entryH, &orig, &scheme, NULL, &def);
-  if(err == MP4NotFoundErr)
+  if(p && p->cachedIdx == idx)
   {
-    /* An unprotected sample entry. In a track that also has protected entries its samples still
-     * take part in the one record per sample rule, as clear samples; anything else is an error. */
-    if(info->isProtected || info->keyCount || info->subsampleCount || !trackHasProtectedEntry(media, p))
-      err = MP4BadParamErr;
-    else
+    def    = p->cachedDef;
+    scheme = p->cachedScheme;
+    clear  = p->cachedClear;
+  }
+  else
+  {
+    err = MP4NewHandle(0, &entryH);
+    if(err) return err;
+    err = MP4GetMediaSampleDescription(media, idx, entryH, NULL);
+    if(err) goto bail;
+    err = ISOGetProtectionInfo(entryH, &orig, &scheme, NULL, &def);
+    if(err == MP4NotFoundErr)
     {
-      err = MP4NoErr;
-      memset(&def, 0, sizeof(def));
-      scheme = p ? p->scheme : 0;
+      /* An unprotected entry is only allowed in a track that also has protected entries. */
+      if(!trackHasProtectedEntry(media, p)) err = MP4BadParamErr;
+      else
+      {
+        err = MP4NoErr;
+        clear = 1;
+        memset(&def, 0, sizeof(def));
+        scheme = p ? p->scheme : 0;
+      }
+    }
+    if(err) goto bail;
+    if(p)
+    {
+      p->cachedIdx    = idx;
+      p->cachedScheme = scheme;
+      p->cachedDef    = def;
+      p->cachedClear  = clear;
     }
   }
-  if(err) goto bail;
+  /* The samples of an unprotected entry take part in the one record per sample rule, as clear. */
+  if(clear && (info->isProtected || info->keyCount || info->subsampleCount))
+    BAILWITHERROR(MP4BadParamErr);
 
   if(p == NULL)
   {
@@ -212,6 +237,10 @@ MP4_EXTERN(MP4Err) ISOAddSampleEncryption(MP4Media media, const ISOCencSampleInf
     if(p == NULL) BAILWITHERROR(MP4NoMemoryErr);
     p->owner          = mdia->information;
     p->scheme         = scheme;
+    p->cachedIdx      = idx;
+    p->cachedScheme   = scheme;
+    p->cachedDef      = def;
+    p->cachedClear    = clear;
     mdia->cencPending = p;
   }
   if(p->count == p->cap)
@@ -250,10 +279,16 @@ static int sameKey(const ISOCencKeyInfo *a, const ISOCencKeyInfo *b)
          memcmp(a->constantIV, b->constantIV, a->constantIVSize) == 0;
 }
 
-static int sameGroup(const ISOCencSampleInfo *a, const ISOCencSampleInfo *b)
+/* The seig entry also carries the pattern of the sample's own sample entry (a track can have
+   entries with different tenc patterns), so samples only share a group when it matches too. */
+static int sameGroup(const CencRec *ra, const CencRec *rb)
 {
+  const ISOCencSampleInfo *a = &ra->info, *b = &rb->info;
   u32 i;
   if(a->isProtected != b->isProtected || a->keyCount != b->keyCount) return 0;
+  if(a->isProtected && (ra->def.cryptByteBlock != rb->def.cryptByteBlock ||
+                        ra->def.skipByteBlock != rb->def.skipByteBlock))
+    return 0;
   for(i = 0; i < a->keyCount; i++)
     if(!sameKey(&a->keys[i], &b->keys[i])) return 0;
   return 1;
@@ -283,6 +318,31 @@ static u32 sampleSaiSize(Layout layout, u32 ivSize, int useSub, const ISOCencSam
     return 2 + n * (2 + ivSize) + 4 + 8 * s->subsampleCount;
   }
   return ivSize + (useSub ? 2 + 6 * s->subsampleCount : 0);
+}
+
+static u32 hashGroup(const CencRec *r)
+{
+  u32 h = 2166136261u, i, j;
+  const ISOCencSampleInfo *a = &r->info;
+#define HMIX(b) (h = (h ^ (u32)(b)) * 16777619u)
+  HMIX(a->isProtected);
+  if(a->isProtected)
+  {
+    HMIX(r->def.cryptByteBlock);
+    HMIX(r->def.skipByteBlock);
+  }
+  HMIX(a->keyCount);
+  for(i = 0; i < a->keyCount; i++)
+  {
+    for(j = 0; j < 16; j++)
+      HMIX(a->keys[i].KID[j]);
+    HMIX(a->keys[i].perSampleIVSize);
+    HMIX(a->keys[i].constantIVSize);
+    for(j = 0; j < a->keys[i].constantIVSize; j++)
+      HMIX(a->keys[i].constantIV[j]);
+  }
+#undef HMIX
+  return h;
 }
 
 static MP4Err serializeSeig(const CencRec *r, MP4Handle h)
@@ -381,6 +441,39 @@ static u32 containerSampleCount(MP4MediaAtomPtr mdia)
   }
 }
 
+/* Adds the 'saie' brand. In a fragmented movie the first ISOStartMovieFragment() has already
+   serialized ftyp and moov into prepend_handle; the brand then has to be patched into that copy,
+   else a saiz version 1/2 that only appears in a later fragment is never announced in ftyp. */
+static MP4Err addSaieBrand(MP4PrivateMovieRecordPtr movie, ISOFileTypeAtomPtr ftyp)
+{
+  MP4Err err;
+  u64 oldSize = 0, newSize = 0, before = 0;
+  u32 total = 0;
+  MP4AtomPtr ftypAtom = (MP4AtomPtr)ftyp;
+  MP4Handle h         = movie->prepend_handle;
+  if(h)
+  {
+    err = ftypAtom->calculateSize(ftypAtom);
+    if(err) return err;
+    oldSize = ftypAtom->size;
+    if(movie->sgnt) before = movie->sgnt->size;
+    err = MP4GetHandleSize(h, &total);
+    if(err) return err;
+    /* a caller-supplied prepend does not start with our ftyp: leave it alone */
+    if(total < before + oldSize || memcmp(*h + before + 4, "ftyp", 4) != 0) h = NULL;
+  }
+  err = ftyp->addStandard(ftyp, MP4_FOUR_CHAR_CODE('s', 'a', 'i', 'e'));
+  if(err || h == NULL) return err;
+  err = ftypAtom->calculateSize(ftypAtom);
+  if(err) return err;
+  newSize = ftypAtom->size;
+  if(newSize == oldSize) return MP4NoErr;
+  err = MP4SetHandleSize(h, total + (u32)(newSize - oldSize));
+  if(err) return err;
+  memmove(*h + before + newSize, *h + before + oldSize, total - before - oldSize);
+  return ftypAtom->serialize(ftypAtom, *h + before);
+}
+
 MP4Err MP4CencFinalizeMedia(MP4MediaAtomPtr mdia)
 {
   MP4Err err = MP4NoErr;
@@ -389,7 +482,8 @@ MP4Err MP4CencFinalizeMedia(MP4MediaAtomPtr mdia)
   int multi = 0, unprot = 0, large = 0, anyMulti = 0, useSub = 0;
   u32 firstIv = 0, nIvSizes = 0, ivSeen[3], nNonzero = 0, nonzero = 0;
   Layout layout;
-  u32 *groupOfRec = NULL, *groupFirst = NULL, *groupIndex = NULL, *sizes = NULL;
+  u32 *groupOfRec = NULL, *groupFirst = NULL, *groupIndex = NULL, *sizes = NULL, *table = NULL;
+  size_t tableSize;
   MP4SampleEncryptionAtomPtr senc                  = NULL;
   MP4SampleAuxiliaryInformationSizesAtomPtr saiz   = NULL;
   MP4SampleAuxiliaryInformationOffsetsAtomPtr saio = NULL;
@@ -445,13 +539,26 @@ MP4Err MP4CencFinalizeMedia(MP4MediaAtomPtr mdia)
   groupIndex = (u32 *)calloc(n, sizeof(u32));
   sizes      = (u32 *)calloc(n, sizeof(u32));
   if(!groupOfRec || !groupFirst || !groupIndex || !sizes) BAILWITHERROR(MP4NoMemoryErr);
+  /* Finding the group of a sample is a hash lookup (a linear search over the groups made this
+     step O(samples * groups)); table slots hold group number + 1. */
+  for(tableSize = 16; tableSize < 2 * (size_t)n; tableSize *= 2)
+    ;
+  table = (u32 *)calloc(tableSize, sizeof(u32));
+  if(!table) BAILWITHERROR(MP4NoMemoryErr);
   for(i = 0; i < n; i++)
   {
     u32 g;
+    size_t slot;
     if(!anyMulti && matchesDefault(&p->rec[i])) continue;
-    for(g = 0; g < nGroups; g++)
-      if(sameGroup(&p->rec[groupFirst[g]].info, &p->rec[i].info)) break;
-    if(g == nGroups) groupFirst[nGroups++] = i;
+    slot = hashGroup(&p->rec[i]) & (tableSize - 1);
+    while(table[slot] && !sameGroup(&p->rec[groupFirst[table[slot] - 1]], &p->rec[i]))
+      slot = (slot + 1) & (tableSize - 1);
+    if(table[slot] == 0)
+    {
+      groupFirst[nGroups++] = i;
+      table[slot]           = nGroups;
+    }
+    g             = table[slot] - 1;
     groupOfRec[i] = g + 1;
   }
   if(nGroups)
@@ -594,7 +701,7 @@ MP4Err MP4CencFinalizeMedia(MP4MediaAtomPtr mdia)
     ISOFileTypeAtomPtr ftyp        = movie ? (ISOFileTypeAtomPtr)movie->ftyp : NULL;
     if(ftyp && ftyp->getStandard(ftyp, MP4_FOUR_CHAR_CODE('s', 'a', 'i', 'e')) == 0)
     {
-      err = ftyp->addStandard(ftyp, MP4_FOUR_CHAR_CODE('s', 'a', 'i', 'e'));
+      err = addSaieBrand(movie, ftyp);
       if(err) goto bail;
     }
   }
@@ -625,6 +732,7 @@ bail:
   free(groupFirst);
   free(groupIndex);
   free(sizes);
+  free(table);
   freePending(p);
   return err;
 }
@@ -915,10 +1023,76 @@ static int copyFromList(MP4LinkedList list, u64 offset, u32 size, char *dst)
   return 0;
 }
 
+static int cmpSencByOffset(const void *a, const void *b)
+{
+  const MP4SampleEncryptionAtom *x = *(MP4SampleEncryptionAtom *const *)a;
+  const MP4SampleEncryptionAtom *y = *(MP4SampleEncryptionAtom *const *)b;
+  return x->streamOffset < y->streamOffset ? -1 : (x->streamOffset > y->streamOffset ? 1 : 0);
+}
+
+static u32 collectSencsFrom(MP4LinkedList list, MP4SampleEncryptionAtomPtr *out)
+{
+  u32 i, n = 0, count = 0;
+  if(list == NULL) return 0;
+  MP4GetListEntryCount(list, &count);
+  for(i = 0; i < count; i++)
+  {
+    MP4SampleEncryptionAtomPtr senc;
+    /* MP4GetListEntry() is O(i): fine here, the index is built once per movie */
+    if(MP4GetListEntry(list, i, (char **)&senc) != MP4NoErr || senc->type != MP4SampleEncryptionAtomType ||
+       senc->rawEntries == NULL)
+      continue;
+    if(out) out[n] = senc;
+    n++;
+  }
+  return n;
+}
+
+/* The senc boxes of a merged movie (one per fragment) are looked up by file offset for every
+   sample: a sorted array makes that O(log F) instead of walking linked lists (O(F^2) with
+   MP4GetListEntry(), per sample). The array is built on first use; movies read from a file do not
+   change afterwards. */
 static int copyFromSenc(MP4SampleTableAtomPtr stbl, u64 offset, u32 size, char *dst)
 {
-  return copyFromList(stbl->atomList, offset, size, dst) ||
-         copyFromList(stbl->sencSources, offset, size, dst);
+  MP4SampleEncryptionAtomPtr *idx = (MP4SampleEncryptionAtomPtr *)stbl->sencIndex;
+  u32 lo, hi;
+  if(idx == NULL)
+  {
+    u32 n = collectSencsFrom(stbl->atomList, NULL) + collectSencsFrom(stbl->sencSources, NULL);
+    if(n == 0) return 0;
+    idx = (MP4SampleEncryptionAtomPtr *)malloc(n * sizeof(*idx));
+    if(idx == NULL)
+      return copyFromList(stbl->atomList, offset, size, dst) ||
+             copyFromList(stbl->sencSources, offset, size, dst);
+    n = collectSencsFrom(stbl->atomList, idx);
+    n += collectSencsFrom(stbl->sencSources, idx + n);
+    qsort(idx, n, sizeof(*idx), cmpSencByOffset);
+    stbl->sencIndex      = idx;
+    stbl->sencIndexCount = n;
+  }
+  /* last box whose payload start (streamOffset + 16) is <= offset */
+  lo = 0;
+  hi = stbl->sencIndexCount;
+  while(lo < hi)
+  {
+    u32 mid = lo + (hi - lo) / 2;
+    if(idx[mid]->streamOffset + 16 <= offset) lo = mid + 1;
+    else
+      hi = mid;
+  }
+  while(lo > 0)
+  {
+    MP4SampleEncryptionAtomPtr senc = idx[lo - 1];
+    u64 start                       = senc->streamOffset + 16;
+    if(offset >= start && offset + size <= start + senc->rawSize)
+    {
+      memcpy(dst, senc->rawEntries + (offset - start), size);
+      return 1;
+    }
+    /* boxes do not overlap: only the nearest one below offset can contain it */
+    break;
+  }
+  return 0;
 }
 
 MP4_EXTERN(MP4Err)
@@ -1040,12 +1214,28 @@ ISOGetSampleEncryption(MP4Media media, u32 sampleNumber, ISOCencSampleInfo *out)
   if(saio->entry_count == saiz->sample_count) offset = saio->offsets[sampleNumber - 1];
   else if(saio->entry_count == 1)
   {
-    /* one contiguous run: add the sizes of the preceding samples */
-    u32 k;
+    /* one contiguous run: add the sizes of the preceding samples (O(1): a product for a default
+       size, else a prefix-sum table that is built once) */
     offset = saio->offsets[0];
-    for(k = 0; k + 1 < sampleNumber; k++)
-      offset += saiz->default_sample_info_size ? saiz->default_sample_info_size
-                                               : saiz->sample_info_sizes[k];
+    if(saiz->default_sample_info_size)
+      offset += (u64)saiz->default_sample_info_size * (sampleNumber - 1);
+    else
+    {
+      if(saiz->prefixSum == NULL)
+      {
+        u32 k;
+        u64 acc = 0;
+        saiz->prefixSum = (u64 *)malloc(((size_t)saiz->sample_count + 1) * sizeof(u64));
+        if(saiz->prefixSum == NULL) BAILWITHERROR(MP4NoMemoryErr);
+        saiz->prefixSum[0] = 0;
+        for(k = 0; k < saiz->sample_count; k++)
+        {
+          acc += saiz->sample_info_sizes[k];
+          saiz->prefixSum[k + 1] = acc;
+        }
+      }
+      offset += saiz->prefixSum[sampleNumber - 1];
+    }
   }
   else
     BAILWITHERROR(MP4BadDataErr);

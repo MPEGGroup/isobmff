@@ -699,6 +699,10 @@ typedef struct MP4SampleAuxiliaryInformationSizesAtom
 
   u32 totalSize;
 
+  /* Reader cache for ISOGetSampleEncryption(): prefixSum[i] is the sum of the sizes of samples 1..i,
+     built on first use, so that locating the SAI of sample n is O(1) instead of O(n). */
+  u64 *prefixSum;
+
   MP4Err (*addSizes)(MP4AtomPtr s, u32 sampleCount, MP4Handle sizesH);
   MP4Err (*mergeSizes)(MP4AtomPtr s, MP4AtomPtr otherSaiz);
   /* Lowest version (0, 1 or 2) that can hold the sizes; versions 1 and 2 need the 'saie' brand. */
@@ -780,6 +784,8 @@ typedef struct MP4SampleTableAtom
   MP4LinkedList SampleAuxiliaryInformationSizes;
   MP4LinkedList SampleAuxiliaryInformationOffsets;
   MP4LinkedList sencSources; /* senc boxes of merged fragments, kept for reading SAI; not written */
+  void *sencIndex;           /* reader cache: senc boxes sorted by file offset (see CencSampleEncryption.c) */
+  u32 sencIndexCount;
 
   MP4LinkedList groupDescriptionList;
   MP4LinkedList sampletoGroupList;
@@ -1752,6 +1758,7 @@ typedef struct MP4SampleEncryptionAtom
   MP4_FULL_ATOM
   u32 sample_count;       /* number of entries in 'samples' */
   MP4SencSample *samples; /* NULL until addSample() or decode() */
+  u32 sample_capacity;    /* allocated entries of 'samples' */
   u32 Per_Sample_IV_Size; /* 0, 8 or 16; not stored in the box */
   u32 use_subsamples;     /* version 0 (flag 0x2) and 2; version 1 always has subsamples */
   u8 *rawEntries;         /* undecoded payload after parsing, until decode() */
@@ -1960,8 +1967,15 @@ typedef struct MP4SampleGroupDescriptionAtom
   u32 default_group_description_index; /* only after version 2 */
 
   u32 groupCount;
+  u32 groupCapacity; /* allocated entries of groups */
 
   sampleGroupEntry *groups;
+
+  /* hash index of the descriptions (group number + 1 per slot), built on demand by
+     findGroupDescriptionIdx() so that looking up a description is not O(groupCount) */
+  u32 *hashIndex;
+  u32 hashIndexSize; /* slots, a power of two */
+  u32 hashIndexed;   /* groups [0, hashIndexed) are in the index */
 
   MP4Err (*addGroupDescription)(struct MP4SampleGroupDescriptionAtom *self,
                                 MP4Handle theDescription, u32 *index);

@@ -238,10 +238,19 @@ static MP4Err addSample(MP4SampleEncryptionAtomPtr self, const MP4SencSample *sa
 
   if(self->samples == NULL && (self->sample_count != 0 || self->rawSize != 0))
     BAILWITHERROR(MP4BadParamErr);
-  grown = (MP4SencSample *)realloc(self->samples, (self->sample_count + 1) * sizeof(*grown));
-  if(grown == NULL) BAILWITHERROR(MP4NoMemoryErr)
-  grown[self->sample_count] = *sample;
-  self->samples             = grown;
+  /* geometric growth: one realloc per sample copies the whole array on allocators that cannot
+     extend it in place (quadratic for millions of samples) */
+  if(self->sample_count >= self->sample_capacity)
+  {
+    u32 newCapacity = self->sample_capacity ? self->sample_capacity + self->sample_capacity / 2 : 16;
+    if(newCapacity <= self->sample_count || newCapacity > 0xffffffffu / sizeof(*grown))
+      BAILWITHERROR(MP4NoMemoryErr);
+    grown = (MP4SencSample *)realloc(self->samples, newCapacity * sizeof(*grown));
+    if(grown == NULL) BAILWITHERROR(MP4NoMemoryErr)
+    self->samples         = grown;
+    self->sample_capacity = newCapacity;
+  }
+  self->samples[self->sample_count] = *sample;
   self->sample_count++;
 bail:
   TEST_RETURN(err);
@@ -368,6 +377,7 @@ static MP4Err decode(MP4SampleEncryptionAtomPtr self, u32 perSampleIVSize, u32 u
   self->rawEntries = NULL;
   self->rawSize    = 0;
   self->samples    = samples;
+  self->sample_capacity = self->sample_count;
   return MP4NoErr;
 bail:
   freeSamples(samples, self->sample_count);

@@ -62,6 +62,8 @@ static void destroy(MP4AtomPtr s)
   }
   DESTROY_ATOM_LIST
   DESTROY_ATOM_LIST_F(sencSources);
+  free(self->sencIndex);
+  self->sencIndex = NULL;
 
   err = MP4DeleteLinkedList(self->groupDescriptionList);
   if(err) goto bail;

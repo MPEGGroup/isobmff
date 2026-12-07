@@ -751,6 +751,31 @@ bail:
   return err;
 }
 
+/* True when every offset of the traf's saio points into the payload of one of the traf's senc
+   boxes. Such offsets are file offsets of SAI, not offsets into an mdat: MP4Movie merging must not
+   move them (and skipping them keeps merging many fragments from being O(fragments * samples)). */
+static int offsetsPointIntoSenc(struct MP4TrackFragmentAtom *traf,
+                                MP4SampleAuxiliaryInformationOffsetsAtomPtr saio, u64 base)
+{
+  u32 i, j, nSenc = 0;
+  if(saio->entry_count == 0) return 1;
+  if(traf->sencList == NULL || MP4GetListEntryCount(traf->sencList, &nSenc) || nSenc == 0) return 0;
+  for(j = 0; j < saio->entry_count; j++)
+  {
+    int found = 0;
+    for(i = 0; i < nSenc && !found; i++)
+    {
+      MP4SampleEncryptionAtomPtr senc;
+      u64 start;
+      if(MP4GetListEntry(traf->sencList, i, (char **)&senc)) return 0;
+      start = senc->streamOffset + 16;
+      found = (base + saio->offsets[j] >= start) && (base + saio->offsets[j] <= start + senc->rawSize);
+    }
+    if(!found) return 0;
+  }
+  return 1;
+}
+
 static MP4Err mergeSampleAuxiliaryInformation(struct MP4TrackFragmentAtom *self,
                                               MP4MediaAtomPtr mdia)
 {
@@ -795,6 +820,7 @@ static MP4Err mergeSampleAuxiliaryInformation(struct MP4TrackFragmentAtom *self,
       if(err) goto bail;
       err = MP4CreateSampleAuxiliaryInformationOffsetsAtom(&saioOfStbl);
       if(err) goto bail;
+      saioOfStbl->offsetsInSenc = 1; /* until a fragment's offsets point somewhere else */
       saizOfStbl->flags = saioOfStbl->flags = saizOfTraf->flags & 1;
       saizOfStbl->aux_info_type = saioOfStbl->aux_info_type = saizOfTraf->aux_info_type;
       saizOfStbl->aux_info_type_parameter                   = saioOfStbl->aux_info_type_parameter =
@@ -809,6 +835,7 @@ static MP4Err mergeSampleAuxiliaryInformation(struct MP4TrackFragmentAtom *self,
 
     err = expandContiguousOffsets(saizOfTraf, saioOfTraf);
     if(err) goto bail;
+    if(!offsetsPointIntoSenc(self, saioOfTraf, tfhd->base_data_offset)) saioOfStbl->offsetsInSenc = 0;
     err = saizOfStbl->mergeSizes((MP4AtomPtr)saizOfStbl, (MP4AtomPtr)saizOfTraf);
     if(err) goto bail;
     err = saioOfStbl->mergeOffsets((MP4AtomPtr)saioOfStbl, (MP4AtomPtr)saioOfTraf,

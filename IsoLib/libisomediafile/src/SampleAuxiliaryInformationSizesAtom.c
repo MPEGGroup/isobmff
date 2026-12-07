@@ -58,6 +58,8 @@ static void destroy(MP4AtomPtr s)
     free(self->sample_info_sizes);
     self->sample_info_sizes = NULL;
   }
+  free(self->prefixSum);
+  self->prefixSum = NULL;
   if(self->super) self->super->destroy(s);
 }
 
@@ -238,6 +240,8 @@ static MP4Err addSizes(MP4AtomPtr s, u32 sampleCount, MP4Handle sizesH)
 
   err      = MP4NoErr;
   onlySize = 0;
+  free(self->prefixSum);
+  self->prefixSum = NULL;
 
   if(self->default_sample_info_size == 0)
   {
@@ -281,6 +285,8 @@ static MP4Err mergeSizes(MP4AtomPtr s, MP4AtomPtr otherSaiz)
 
   self  = (MP4SampleAuxiliaryInformationSizesAtomPtr)s;
   other = (MP4SampleAuxiliaryInformationSizesAtomPtr)otherSaiz;
+  free(self->prefixSum);
+  self->prefixSum = NULL;
 
   if(self->default_sample_info_size != 0)
   {
