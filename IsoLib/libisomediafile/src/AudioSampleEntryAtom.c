@@ -105,6 +105,7 @@ static MP4Err createFromInputStream(MP4AtomPtr s, MP4AtomPtr proto, MP4InputStre
     MP4FileMappingInputStreamPtr fm = (MP4FileMappingInputStreamPtr)inputStream;
     currentOffset                   = fm->current_offset;
     err                             = MP4ParseAtom(inputStream, &atm);
+    if(err) goto bail; /* atm is not valid on error; do not loop on a failing parse */
 
     if(self->bytesRead + atm->size > self->size && self->reserved2[1] == 1)
     {

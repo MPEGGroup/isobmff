@@ -92,9 +92,9 @@ static MP4Err buildSinf(u32 origFormat, u32 schemeType, u32 schemeVersion,
 
   err = MP4CreateSchemeInfoAtom(&schi);
   if(err) goto bail;
-  err  = schi->addAtom(schi, (MP4AtomPtr)tenc);
-  tenc = NULL; /* owned by schi from here on, also on failure */
-  if(err) goto bail;
+  err = schi->addAtom(schi, (MP4AtomPtr)tenc);
+  if(err) goto bail; /* schi did not take tenc over: it is destroyed below */
+  tenc = NULL;       /* owned by schi from here on */
   err  = appendAtom(payload, (MP4AtomPtr)schi);
   schi = NULL;
 bail:
@@ -256,6 +256,8 @@ static MP4Err pssh(MP4Movie movie, u32 index, MP4ProtectionSystemSpecificHeaderA
 {
   u32 i, n, seen = 0;
   GETMOVIEATOM(movie);
+  /* a file without 'moov' (ftyp only, or a truncated file) opens fine but has no movie atom */
+  if(movieAtom == NULL) BAILWITHERROR(MP4BadDataErr)
 
   err = MP4GetListEntryCount(movieAtom->atomList, &n);
   if(err) goto bail;

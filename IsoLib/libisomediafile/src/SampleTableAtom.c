@@ -35,6 +35,31 @@ static void destroy(MP4AtomPtr s)
   err  = MP4NoErr;
   self = (MP4SampleTableAtomPtr)s;
   if(self == NULL) BAILWITHERROR(MP4BadParamErr)
+  /* saiz/saio added by the CENC writer (addToContainer) live only in the typed lists; free those
+     that atomList does not own, before atomList is destroyed. */
+  {
+    MP4LinkedList lists[2];
+    u32 li, e, k;
+    lists[0] = self->SampleAuxiliaryInformationSizes;
+    lists[1] = self->SampleAuxiliaryInformationOffsets;
+    for(li = 0; li < 2; li++)
+    {
+      if(lists[li] == NULL) continue;
+      for(e = 0; e < lists[li]->entryCount; e++)
+      {
+        MP4AtomPtr a = NULL, b = NULL;
+        int owned    = 0;
+        if(MP4GetListEntry(lists[li], e, (char **)&a) != MP4NoErr || a == NULL) continue;
+        for(k = 0; self->atomList && k < self->atomList->entryCount; k++)
+          if(MP4GetListEntry(self->atomList, k, (char **)&b) == MP4NoErr && b == a)
+          {
+            owned = 1;
+            break;
+          }
+        if(!owned) a->destroy(a);
+      }
+    }
+  }
   DESTROY_ATOM_LIST
   DESTROY_ATOM_LIST_F(sencSources);
 

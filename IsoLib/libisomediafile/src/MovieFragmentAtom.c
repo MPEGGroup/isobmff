@@ -98,7 +98,6 @@ static MP4Err mergeFragments(struct MP4MovieFragmentAtom *self, MP4MovieAtomPtr 
     u64 mediaDuration, initialMediaDuration;
     u32 tfhd_flags;
     u32 groupDescriptionCount;
-    ISOHandle desc;
     u32 n;
     MP4SampleGroupDescriptionAtomPtr groupDescriptionTraf;
     MP4MediaInformationAtomPtr minf;
@@ -144,7 +143,6 @@ static MP4Err mergeFragments(struct MP4MovieFragmentAtom *self, MP4MovieAtomPtr 
     minf = (MP4MediaInformationAtomPtr)mdia->information;
     stbl = (MP4SampleTableAtomPtr)minf->sampleTable;
 
-    ISONewHandle(0, &desc);
     MP4GetListEntryCount(traf->groupDescriptionList, &groupDescriptionCount);
     for(n = 0; n < groupDescriptionCount; n++)
     {

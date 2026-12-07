@@ -36,6 +36,8 @@ static void destroy(MP4AtomPtr s)
   if(self == NULL) BAILWITHERROR(MP4BadParamErr)
   DESTROY_ATOM_LIST_F(atomList);
   DESTROY_ATOM_LIST_F(sencList);
+  DESTROY_ATOM_LIST_F(saizList);
+  DESTROY_ATOM_LIST_F(saioList);
   DESTROY_ATOM_LIST_F(sampletoGroupList);
   DESTROY_ATOM_LIST_F(groupDescriptionList);
   (self->tfhd)->destroy((MP4AtomPtr)(self->tfhd));

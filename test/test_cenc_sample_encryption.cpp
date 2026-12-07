@@ -680,3 +680,27 @@ TEST_CASE("fragments: a multi-key fragment followed by a single-key fragment", "
   checkRoundTrip(path, flatten(frags));
   std::remove(path.c_str());
 }
+
+TEST_CASE("flat protected write does not leak saiz/saio", "[cenc][leakreg]")
+{
+  const std::string path = "test_cenc_leak_flat.mp4";
+  ISOCencKeyInfo key     = constKey(0x11);
+  Sample s(true, {key}, {sub(1, 5, 100), sub(1, 7, 32)});
+  Writer w(key);
+  REQUIRE(MP4BeginMediaEdits(w.media) == MP4NoErr);
+  for(int i = 0; i < 3; i++)
+    addSample(w.media, w.entryH, s);
+  REQUIRE(MP4EndMediaEdits(w.media) == MP4NoErr);
+  REQUIRE(MP4WriteMovieToFile(w.moov, path.c_str()) == MP4NoErr);
+}
+
+TEST_CASE("fragmented protected write does not leak traf saiz/saio or trex", "[cenc][leakreg]")
+{
+  ISOCencKeyInfo key = constKey(0x22);
+  std::vector<std::vector<Sample>> frags(2);
+  for(int f = 0; f < 2; f++)
+    for(int i = 0; i < 2; i++)
+      frags[f].push_back(Sample(true, {key}, {sub(1, 5, 100), sub(1, 7, 32)}));
+  writeFragmented("test_cenc_leak_frag.mp4", key, frags);
+  std::remove("test_cenc_leak_frag.mp4");
+}

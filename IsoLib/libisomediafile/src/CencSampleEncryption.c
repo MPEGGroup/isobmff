@@ -140,6 +140,30 @@ static MP4Err currentSampleEntryIndex(MP4MediaAtomPtr mdia, u32 *idx)
   return MP4NoErr;
 }
 
+/* Does the track have a protected sample entry (or records of one) already? */
+static int trackHasProtectedEntry(MP4Media media, const CencPending *p)
+{
+  u32 i;
+  if(p && p->scheme) return 1;
+  for(i = 1; i <= 64; i++)
+  {
+    MP4Handle h = NULL;
+    u32 orig, scheme;
+    ISOCencTrackDefaults d;
+    MP4Err e;
+    if(MP4NewHandle(0, &h)) return 0;
+    e = MP4GetMediaSampleDescription(media, i, h, NULL);
+    if(e == MP4NoErr && ISOGetProtectionInfo(h, &orig, &scheme, NULL, &d) == MP4NoErr)
+    {
+      MP4DisposeHandle(h);
+      return 1;
+    }
+    MP4DisposeHandle(h);
+    if(e != MP4NoErr) break; /* no entry with this index */
+  }
+  return 0;
+}
+
 MP4_EXTERN(MP4Err) ISOAddSampleEncryption(MP4Media media, const ISOCencSampleInfo *info)
 {
   MP4Err err;
@@ -167,7 +191,19 @@ MP4_EXTERN(MP4Err) ISOAddSampleEncryption(MP4Media media, const ISOCencSampleInf
   err = MP4GetMediaSampleDescription(media, idx, entryH, NULL);
   if(err) goto bail;
   err = ISOGetProtectionInfo(entryH, &orig, &scheme, NULL, &def);
-  if(err == MP4NotFoundErr) err = MP4BadParamErr; /* the sample entry is not protected */
+  if(err == MP4NotFoundErr)
+  {
+    /* An unprotected sample entry. In a track that also has protected entries its samples still
+     * take part in the one record per sample rule, as clear samples; anything else is an error. */
+    if(info->isProtected || info->keyCount || info->subsampleCount || !trackHasProtectedEntry(media, p))
+      err = MP4BadParamErr;
+    else
+    {
+      err = MP4NoErr;
+      memset(&def, 0, sizeof(def));
+      scheme = p ? p->scheme : 0;
+    }
+  }
   if(err) goto bail;
 
   if(p == NULL)
@@ -186,6 +222,7 @@ MP4_EXTERN(MP4Err) ISOAddSampleEncryption(MP4Media media, const ISOCencSampleInf
     p->rec = nr;
     p->cap = cap;
   }
+  if(p->scheme == 0) p->scheme = scheme;
   err = copyInfo(&p->rec[p->count].info, info);
   if(err) goto bail;
   p->rec[p->count].def = def;
@@ -285,20 +322,38 @@ static MP4Err serializeSeig(const CencRec *r, MP4Handle h)
   return err;
 }
 
-static MP4Err addToContainer(MP4MediaAtomPtr mdia, MP4AtomPtr atom)
+/* Adds a box to the traf or stbl. *taken tells whether the container owns the box afterwards, also
+ * when an error is returned: a box that was not stored must be destroyed by the caller. */
+static MP4Err addToContainer(MP4MediaAtomPtr mdia, MP4AtomPtr atom, int *taken)
 {
+  MP4Err err;
+  *taken = 0;
   if(mdia->information->type == MP4TrackFragmentAtomType)
-    return ((MP4TrackFragmentAtomPtr)mdia->information)
-      ->addAtom((MP4TrackFragmentAtomPtr)mdia->information, atom);
+  {
+    err = ((MP4TrackFragmentAtomPtr)mdia->information)
+            ->addAtom((MP4TrackFragmentAtomPtr)mdia->information, atom);
+    *taken = err == MP4NoErr; /* the list entry is added last, a failure stores nothing */
+    return err;
+  }
   {
     MP4MediaInformationAtomPtr minf = (MP4MediaInformationAtomPtr)mdia->information;
     MP4SampleTableAtomPtr stbl      = (MP4SampleTableAtomPtr)minf->sampleTable;
+    u32 before = 0, after = 0;
     /* stbl->addAtom() would list saiz and saio twice, as typed list entry and as child */
     if(atom->type == MP4SampleAuxiliaryInformationSizesAtomType)
-      return MP4AddListEntry(atom, stbl->SampleAuxiliaryInformationSizes);
-    if(atom->type == MP4SampleAuxiliaryInformationOffsetsAtomType)
-      return MP4AddListEntry(atom, stbl->SampleAuxiliaryInformationOffsets);
-    return stbl->addAtom(stbl, atom);
+      err = MP4AddListEntry(atom, stbl->SampleAuxiliaryInformationSizes);
+    else if(atom->type == MP4SampleAuxiliaryInformationOffsetsAtomType)
+      err = MP4AddListEntry(atom, stbl->SampleAuxiliaryInformationOffsets);
+    else
+    {
+      MP4GetListEntryCount(stbl->atomList, &before);
+      err = stbl->addAtom(stbl, atom);
+      MP4GetListEntryCount(stbl->atomList, &after);
+      *taken = after > before; /* stbl->addAtom() lists the box in atomList first */
+      return err;
+    }
+    *taken = err == MP4NoErr;
+    return err;
   }
 }
 
@@ -544,19 +599,23 @@ MP4Err MP4CencFinalizeMedia(MP4MediaAtomPtr mdia)
     }
   }
 
-  err  = addToContainer(mdia, (MP4AtomPtr)saiz);
-  saiz = NULL;
-  if(err) goto bail;
-  err = addToContainer(mdia, (MP4AtomPtr)saio);
-  if(err)
   {
+    int taken = 0;
+    /* senc->saio is a plain reference: whoever ends up owning the saio, senc must not free it */
     senc->saio = NULL;
-    saio       = NULL;
-    goto bail;
+    err        = addToContainer(mdia, (MP4AtomPtr)saiz, &taken);
+    if(taken) saiz = NULL;
+    if(err) goto bail;
+    err = addToContainer(mdia, (MP4AtomPtr)saio, &taken);
+    if(taken)
+    {
+      senc->saio = (MP4AtomPtr)saio;
+      saio       = NULL;
+    }
+    if(err) goto bail;
+    err = addToContainer(mdia, (MP4AtomPtr)senc, &taken);
+    if(taken) senc = NULL;
   }
-  saio = NULL;
-  err  = addToContainer(mdia, (MP4AtomPtr)senc);
-  senc = NULL;
 bail:
   if(h) MP4DisposeHandle(h);
   if(senc) ((MP4AtomPtr)senc)->destroy((MP4AtomPtr)senc);
