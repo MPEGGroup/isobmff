@@ -193,6 +193,7 @@ add_library(
     src/TimeToSampleAtom.c
     src/TrackAtom.c
     src/TrackEncryptionAtom.c
+    src/CencProtection.c
     src/TrackExtendsAtom.c
     src/TrackExtensionPropertiesAtom.c
     src/TrackFragmentAtom.c

@@ -1155,6 +1155,54 @@ extern "C"
   /** @brief Frees the keys of an entry filled in by ISOParseCencGroupEntry(). */
   MP4_EXTERN(void)
   ISOFreeCencGroupEntry(ISOCencGroupEntry *entry);
+
+  /** Track-level defaults carried by a 'tenc' box. Never holds content-encryption keys. */
+  typedef struct ISOCencTrackDefaults
+  {
+    u32 isProtected;
+    u32 perSampleIVSize; /**< 0, 8 or 16 */
+    u32 cryptByteBlock;  /**< pattern schemes only */
+    u32 skipByteBlock;   /**< pattern schemes only */
+    u8 KID[16];
+    u32 constantIVSize; /**< 8 or 16 when isProtected and perSampleIVSize is 0, else 0 */
+    u8 constantIV[16];
+  } ISOCencTrackDefaults;
+
+  /**
+   * @brief Protects a sample entry: the entry is renamed to encv (MP4VisualHandlerType) or enca
+   * (MP4AudioHandlerType) and gets a 'sinf' with frma, schm and schi/tenc. Works on any entry type.
+   * @param sampleEntryH an unprotected sample entry, as given to MP4NewSampleDescription()
+   * @param mediaType MP4VisualHandlerType or MP4AudioHandlerType
+   * @param schemeType 'cenc', 'cens', 'cbc1' or 'cbcs'
+   */
+  MP4_EXTERN(MP4Err)
+  ISOProtectSampleEntry(MP4Handle sampleEntryH, u32 mediaType, u32 schemeType, u32 schemeVersion,
+                        const ISOCencTrackDefaults *defaults);
+  /**
+   * @brief Reads the original format, scheme and tenc defaults of a protected sample entry, e.g.
+   * from MP4GetMediaSampleDescription(). schemeType, schemeVersion and defaults may be NULL.
+   * Returns MP4NotFoundErr if the entry is not protected, or has no 'tenc' when defaults is
+   * requested.
+   */
+  MP4_EXTERN(MP4Err)
+  ISOGetProtectionInfo(MP4Handle sampleEntryH, u32 *origFormat, u32 *schemeType, u32 *schemeVersion,
+                       ISOCencTrackDefaults *defaults);
+  /**
+   * @brief Adds a 'pssh' to the movie. Version 1 is used when kidCount is non-zero.
+   * @param KIDs kidCount * 16 bytes, may be NULL if kidCount is 0
+   * @param data the system-specific payload, may be NULL
+   */
+  MP4_EXTERN(MP4Err)
+  ISOAddPSSH(MP4Movie movie, const u8 systemID[16], u32 kidCount, const u8 *KIDs, MP4Handle data);
+  /** @brief Number of 'pssh' boxes in the movie. */
+  MP4_EXTERN(MP4Err) ISOGetPSSHCount(MP4Movie movie, u32 *count);
+  /**
+   * @brief Gets the pssh with the given 0-based index. kids and data may be NULL; they are resized
+   * to hold kidCount * 16 bytes and the payload.
+   */
+  MP4_EXTERN(MP4Err)
+  ISOGetIndPSSH(MP4Movie movie, u32 index, u8 systemID[16], u32 *kidCount, MP4Handle kids,
+                MP4Handle data);
   /**
    * @brief Set the SampleToGroup mapping type
    *
