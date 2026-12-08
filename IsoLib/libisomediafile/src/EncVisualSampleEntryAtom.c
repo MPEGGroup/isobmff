@@ -103,7 +103,12 @@ static MP4Err addAtom(MP4EncVisualSampleEntryAtomPtr self, MP4AtomPtr atom)
   MP4Err err;
   err = MP4NoErr;
   if(atom == NULL) BAILWITHERROR(MP4BadParamErr);
-  if(atom->type == MP4SecurityInfoAtomType) self->SecurityInfo = atom;
+  if(atom->type == MP4SecurityInfoAtomType)
+  {
+    /* a repeated sinf replaces the earlier one (as before), which must not leak */
+    if(self->SecurityInfo && self->SecurityInfo != atom) self->SecurityInfo->destroy(self->SecurityInfo);
+    self->SecurityInfo = atom;
+  }
   else
   {
     err = MP4AddListEntry(atom, self->ExtensionAtomList);

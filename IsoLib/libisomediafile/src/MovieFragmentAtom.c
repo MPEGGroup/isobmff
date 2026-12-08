@@ -63,7 +63,9 @@ static MP4Err mdatMoved(struct MP4MovieAtom *s, u64 mdatBase, u64 mdatEnd, s32 m
     err = MP4GetListEntry(self->atomList, i, (char **)&traf);
     if(err) goto bail;
     if(traf == NULL) BAILWITHERROR(MP4InvalidMediaErr);
-    err = traf->mdatMoved((struct MP4MediaInformationAtom *)traf, mdatBase, mdatEnd, mdatOffset);
+    /* trun data offsets are relative to the moof: skip the moof and the mdat header */
+    err = traf->mdatMoved((struct MP4MediaInformationAtom *)traf, mdatBase, mdatEnd,
+                          mdatOffset >= 0 ? (s32)(self->size + 8) : -(s32)(self->size + 8));
     if(err) goto bail;
   }
 bail:
@@ -96,7 +98,6 @@ static MP4Err mergeFragments(struct MP4MovieFragmentAtom *self, MP4MovieAtomPtr 
     u64 mediaDuration, initialMediaDuration;
     u32 tfhd_flags;
     u32 groupDescriptionCount;
-    ISOHandle desc;
     u32 n;
     MP4SampleGroupDescriptionAtomPtr groupDescriptionTraf;
     MP4MediaInformationAtomPtr minf;
@@ -142,7 +143,6 @@ static MP4Err mergeFragments(struct MP4MovieFragmentAtom *self, MP4MovieAtomPtr 
     minf = (MP4MediaInformationAtomPtr)mdia->information;
     stbl = (MP4SampleTableAtomPtr)minf->sampleTable;
 
-    ISONewHandle(0, &desc);
     MP4GetListEntryCount(traf->groupDescriptionList, &groupDescriptionCount);
     for(n = 0; n < groupDescriptionCount; n++)
     {

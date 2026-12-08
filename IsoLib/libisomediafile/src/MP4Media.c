@@ -731,7 +731,10 @@ MP4GetMediaSampleDescription(MP4Media theMedia, u32 index, MP4Handle outDescript
   {
     BAILWITHERROR(MP4BadParamErr);
   }
-  minf = (MP4MediaInformationAtomPtr)((MP4MediaAtomPtr)theMedia)->information;
+  /* while fragmenting, 'information' is the traf and the minf is in true_minf */
+  minf = (MP4MediaInformationAtomPtr)(((MP4MediaAtomPtr)theMedia)->true_minf
+                                        ? ((MP4MediaAtomPtr)theMedia)->true_minf
+                                        : ((MP4MediaAtomPtr)theMedia)->information);
   if(minf == NULL)
   {
     BAILWITHERROR(MP4InvalidMediaErr);
@@ -2192,7 +2195,7 @@ bail:
 MP4_EXTERN(MP4Err)
 MP4SetupSampleAuxiliaryInformation(MP4Media theMedia, u8 isUsingAuxInfoPropertiesFlag,
                                    u32 aux_info_type, u32 aux_info_type_parameter,
-                                   u8 default_sample_info_size)
+                                   u32 default_sample_info_size)
 {
   MP4Err err;
   MP4MediaAtomPtr mdia;

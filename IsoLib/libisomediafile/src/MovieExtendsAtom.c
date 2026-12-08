@@ -34,10 +34,8 @@ static void destroy(MP4AtomPtr s)
 
   self = (MP4MovieExtendsAtomPtr)s;
   if(self == NULL) BAILWITHERROR(MP4BadParamErr)
-  err = MP4DeleteLinkedList(self->trackExtendsList);
-  if(err) goto bail;
-  err = MP4DeleteLinkedList(self->trackExtensionPropertiesList);
-  if(err) goto bail;
+  DESTROY_ATOM_LIST_F(trackExtendsList);
+  DESTROY_ATOM_LIST_F(trackExtensionPropertiesList);
 
   if(self->super) self->super->destroy(s);
 

@@ -35,7 +35,35 @@ static void destroy(MP4AtomPtr s)
   err  = MP4NoErr;
   self = (MP4SampleTableAtomPtr)s;
   if(self == NULL) BAILWITHERROR(MP4BadParamErr)
+  /* saiz/saio added by the CENC writer (addToContainer) live only in the typed lists; free those
+     that atomList does not own, before atomList is destroyed. */
+  {
+    MP4LinkedList lists[2];
+    u32 li, e, k;
+    lists[0] = self->SampleAuxiliaryInformationSizes;
+    lists[1] = self->SampleAuxiliaryInformationOffsets;
+    for(li = 0; li < 2; li++)
+    {
+      if(lists[li] == NULL) continue;
+      for(e = 0; e < lists[li]->entryCount; e++)
+      {
+        MP4AtomPtr a = NULL, b = NULL;
+        int owned    = 0;
+        if(MP4GetListEntry(lists[li], e, (char **)&a) != MP4NoErr || a == NULL) continue;
+        for(k = 0; self->atomList && k < self->atomList->entryCount; k++)
+          if(MP4GetListEntry(self->atomList, k, (char **)&b) == MP4NoErr && b == a)
+          {
+            owned = 1;
+            break;
+          }
+        if(!owned) a->destroy(a);
+      }
+    }
+  }
   DESTROY_ATOM_LIST
+  DESTROY_ATOM_LIST_F(sencSources);
+  free(self->sencIndex);
+  self->sencIndex = NULL;
 
   err = MP4DeleteLinkedList(self->groupDescriptionList);
   if(err) goto bail;
@@ -362,7 +390,8 @@ static MP4Err addSamples(struct MP4SampleTableAtom *self, u32 sampleCount, u64 s
     err = stss->addSamples(stss, beginningSampleNumber, sampleCount, syncSamplesH);
     if(err) goto bail;
   }
-  sampleDescriptionIndex = stsd->getEntryCount(stsd);
+  sampleDescriptionIndex =
+    self->currentSampleEntryIndex ? self->currentSampleEntryIndex : stsd->getEntryCount(stsd);
   if(sampleDescriptionIndex == 0)
   {
     BAILWITHERROR(MP4InvalidMediaErr);
@@ -877,6 +906,7 @@ MP4Err MP4CreateSampleTableAtom(MP4SampleTableAtomPtr *outAtom)
   self->getCurrentDataReferenceIndex = getCurrentDataReferenceIndex;
   self->extendLastSampleDuration     = extendLastSampleDuration;
   self->addSamples                   = addSamples;
+  self->addAtom                      = addAtom;
   self->setupNew                     = setupNew;
   self->setfieldsize                 = setfieldsize;
   self->getCurrentSampleEntryIndex   = getCurrentSampleEntryIndex;
@@ -905,6 +935,8 @@ MP4Err MP4CreateSampleTableAtom(MP4SampleTableAtomPtr *outAtom)
   err = MP4MakeLinkedList(&(self->SampleAuxiliaryInformationSizes));
   if(err) goto bail;
   err = MP4MakeLinkedList(&(self->SampleAuxiliaryInformationOffsets));
+  if(err) goto bail;
+  err = MP4MakeLinkedList(&(self->sencSources));
   if(err) goto bail;
 
   *outAtom = self;

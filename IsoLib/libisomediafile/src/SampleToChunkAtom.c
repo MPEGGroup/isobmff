@@ -237,7 +237,7 @@ static MP4Err lookupSample(MP4AtomPtr s, u32 sampleNumber, u32 *outChunkNumber,
       if(err) goto bail;
       nextChunk           = nextEntryP->firstChunk;
       samplesThisChunkRun = (nextChunk - firstChunkInRun) * p->samplesPerChunk;
-      if(sampleNumber <= (firstSampleThisChunkRun + samplesThisChunkRun))
+      if(sampleNumber < (firstSampleThisChunkRun + samplesThisChunkRun))
       {
         u32 sampleOffsetInThisChunk;
         sampleOffsetInThisChunk = (sampleNumber - firstSampleThisChunkRun);

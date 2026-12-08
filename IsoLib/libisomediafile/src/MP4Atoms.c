@@ -498,6 +498,19 @@ MP4Err MP4CreateAtom(u32 atomType, MP4AtomPtr *outAtom)
     err = MP4CreateOriginalFormatAtom((MP4OriginalFormatAtomPtr *)&newAtom);
     break;
 
+  case MP4TrackEncryptionAtomType:
+    err = MP4CreateTrackEncryptionAtom((MP4TrackEncryptionAtomPtr *)&newAtom);
+    break;
+
+  case MP4ProtectionSystemSpecificHeaderAtomType:
+    err = MP4CreateProtectionSystemSpecificHeaderAtom(
+      (MP4ProtectionSystemSpecificHeaderAtomPtr *)&newAtom);
+    break;
+
+  case MP4SampleEncryptionAtomType:
+    err = MP4CreateSampleEncryptionAtom((MP4SampleEncryptionAtomPtr *)&newAtom);
+    break;
+
   case MP4SchemeInfoAtomType:
     err = MP4CreateSchemeInfoAtom((MP4SchemeInfoAtomPtr *)&newAtom);
     break;

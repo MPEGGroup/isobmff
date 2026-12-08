@@ -62,7 +62,7 @@ static void setFlags(struct MP4TrackRunAtom *self, MP4TrackFragmentHeaderAtomPtr
 
   flags = 0;
 
-  if(self->data_offset != 0) flags |= trun_data_offset_present;
+  flags |= trun_data_offset_present;
 
   entry                    = self->entries;
   self->first_sample_flags = entry->sample_flags;

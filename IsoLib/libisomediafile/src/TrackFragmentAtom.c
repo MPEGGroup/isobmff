@@ -35,6 +35,9 @@ static void destroy(MP4AtomPtr s)
   self = (MP4TrackFragmentAtomPtr)s;
   if(self == NULL) BAILWITHERROR(MP4BadParamErr)
   DESTROY_ATOM_LIST_F(atomList);
+  DESTROY_ATOM_LIST_F(sencList);
+  DESTROY_ATOM_LIST_F(saizList);
+  DESTROY_ATOM_LIST_F(saioList);
   DESTROY_ATOM_LIST_F(sampletoGroupList);
   DESTROY_ATOM_LIST_F(groupDescriptionList);
   (self->tfhd)->destroy((MP4AtomPtr)(self->tfhd));
@@ -68,6 +71,9 @@ static MP4Err addAtom(MP4TrackFragmentAtomPtr self, MP4AtomPtr atom)
   case MP4SampleAuxiliaryInformationOffsetsAtomType:
     err = MP4AddListEntry(atom, self->saioList);
     break;
+  case MP4SampleEncryptionAtomType:
+    err = MP4AddListEntry(atom, self->sencList);
+    break;
   case MP4TrackRunAtomType:
     err = MP4AddListEntry(atom, self->atomList);
     break;
@@ -91,6 +97,7 @@ static MP4Err mdatMoved(struct MP4MediaInformationAtom *s, u64 mdatBase, u64 mda
   MP4Err err;
   MP4TrackFragmentAtomPtr self;
   MP4TrackFragmentHeaderAtomPtr tfhd;
+  MP4ListItemPtr item;
 
   self = (MP4TrackFragmentAtomPtr)s;
 
@@ -101,7 +108,12 @@ static MP4Err mdatMoved(struct MP4MediaInformationAtom *s, u64 mdatBase, u64 mda
   tfhd = (MP4TrackFragmentHeaderAtomPtr)self->tfhd;
   if(tfhd == NULL) BAILWITHERROR(MP4BadParamErr)
 
-  if(self->samples_use_mdat == 1) tfhd->base_data_offset = mdatOffset;
+  /* tfhd uses default-base-is-moof, so the trun data offsets are moof relative */
+  if(self->samples_use_mdat == 1)
+  {
+    for(item = self->atomList ? self->atomList->head : NULL; item; item = item->link)
+      ((MP4TrackRunAtomPtr)item->data)->data_offset += mdatOffset;
+  }
 
 bail:
   TEST_RETURN(err);
@@ -367,6 +379,7 @@ static MP4Err serialize(struct MP4Atom *s, char *buffer)
     SERIALIZE_ATOM(tfdt);
     SERIALIZE_ATOM_LIST(saizList);
     SERIALIZE_ATOM_LIST(saioList);
+    SERIALIZE_ATOM_LIST(sencList);
 
     SERIALIZE_ATOM_LIST(atomList);
     SERIALIZE_ATOM_LIST(groupDescriptionList);
@@ -395,7 +408,7 @@ static MP4Err calculateSize(struct MP4Atom *s)
   tfhd->default_sample_duration = 0;
   tfhd->default_sample_flags    = 0;
   tfhd->default_sample_size     = 0;
-  tfhd_flags                    = tfhd_base_data_offset_present;
+  tfhd_flags                    = tfhd_default_base_is_moof;
 
   if(self->atomList)
   {
@@ -455,6 +468,7 @@ static MP4Err calculateSize(struct MP4Atom *s)
     ADD_ATOM_SIZE(tfdt);
     ADD_ATOM_LIST_SIZE(saizList);
     ADD_ATOM_LIST_SIZE(saioList);
+    ADD_ATOM_LIST_SIZE(sencList);
     ADD_ATOM_LIST_SIZE(atomList);
     ADD_ATOM_LIST_SIZE(groupDescriptionList);
     ADD_ATOM_LIST_SIZE(sampletoGroupList);
@@ -574,12 +588,14 @@ static MP4Err mergeRuns(MP4TrackFragmentAtomPtr self, MP4MediaAtomPtr mdia)
         }
         MP4SetHandleSize(syncSamplesH, synccount * sizeof(u32));
 
+        if(trun->version == 1) stbl->useSignedCompositionTimeOffsets = 1;
         stbl->setDefaultSampleEntry(stbl, tfhd->sample_description_index);
 
         err = mdia->addSampleReference(
           mdia, tfhd->base_data_offset + trun->data_offset, count, durationsH, sizesH, NULL,
           ((flags & trun_sample_composition_times_present) != 0 ? decodingOffsetsH : NULL),
-          (all_sync == 0 ? syncSamplesH : NULL), (havepads != 0 ? padsH : NULL));
+          ((all_sync == 0 || stbl->SyncSample != NULL) ? syncSamplesH : NULL),
+          (havepads != 0 ? padsH : NULL));
         if(err) goto bail;
 
         if(havedeps)
@@ -674,20 +690,112 @@ bail:
   return err;
 }
 
+static u32 trafSampleCount(MP4TrackFragmentAtomPtr self)
+{
+  u32 i, n = 0;
+  for(i = 0; i < self->atomList->entryCount; i++)
+  {
+    MP4TrackRunAtomPtr trun;
+    if(MP4GetListEntry(self->atomList, i, (char **)&trun) == MP4NoErr && trun &&
+       trun->type == MP4TrackRunAtomType)
+      n += trun->samplecount;
+  }
+  return n;
+}
+
+/* A saio with one offset describes contiguous data: one offset per sample is easier to merge. */
+static MP4Err expandContiguousOffsets(MP4SampleAuxiliaryInformationSizesAtomPtr saiz,
+                                      MP4SampleAuxiliaryInformationOffsetsAtomPtr saio)
+{
+  u32 i;
+  u64 *all, at;
+  if(saio->entry_count != 1 || saiz->sample_count <= 1) return MP4NoErr;
+  all = (u64 *)malloc(saiz->sample_count * sizeof(u64));
+  if(all == NULL) return MP4NoMemoryErr;
+  at = saio->offsets[0];
+  for(i = 0; i < saiz->sample_count; i++)
+  {
+    all[i] = at;
+    at +=
+      saiz->default_sample_info_size ? saiz->default_sample_info_size : saiz->sample_info_sizes[i];
+  }
+  free(saio->offsets);
+  saio->offsets     = all;
+  saio->entry_count = saiz->sample_count;
+  return MP4NoErr;
+}
+
+/* Appends `count` samples without auxiliary information. */
+static MP4Err padSai(MP4SampleAuxiliaryInformationSizesAtomPtr saiz,
+                     MP4SampleAuxiliaryInformationOffsetsAtomPtr saio, u32 count)
+{
+  MP4Err err;
+  MP4SampleAuxiliaryInformationSizesAtomPtr zs   = NULL;
+  MP4SampleAuxiliaryInformationOffsetsAtomPtr zo = NULL;
+  if(count == 0) return MP4NoErr;
+  err = MP4CreateSampleAuxiliaryInformationSizesAtom(&zs);
+  if(err) goto bail;
+  err = MP4CreateSampleAuxiliaryInformationOffsetsAtom(&zo);
+  if(err) goto bail;
+  zs->sample_count      = count;
+  zs->sample_info_sizes = (u32 *)calloc(count, sizeof(u32));
+  zo->offsets           = (u64 *)calloc(count, sizeof(u64));
+  if(!zs->sample_info_sizes || !zo->offsets) BAILWITHERROR(MP4NoMemoryErr);
+  zo->entry_count = count;
+  err             = saiz->mergeSizes((MP4AtomPtr)saiz, (MP4AtomPtr)zs);
+  if(err) goto bail;
+  err = saio->mergeOffsets((MP4AtomPtr)saio, (MP4AtomPtr)zo, 0);
+bail:
+  if(zs) ((MP4AtomPtr)zs)->destroy((MP4AtomPtr)zs);
+  if(zo) ((MP4AtomPtr)zo)->destroy((MP4AtomPtr)zo);
+  return err;
+}
+
+/* True when every offset of the traf's saio points into the payload of one of the traf's senc
+   boxes. Such offsets are file offsets of SAI, not offsets into an mdat: MP4Movie merging must not
+   move them (and skipping them keeps merging many fragments from being O(fragments * samples)). */
+static int offsetsPointIntoSenc(struct MP4TrackFragmentAtom *traf,
+                                MP4SampleAuxiliaryInformationOffsetsAtomPtr saio, u64 base)
+{
+  u32 i, j, nSenc = 0;
+  if(saio->entry_count == 0) return 1;
+  if(traf->sencList == NULL || MP4GetListEntryCount(traf->sencList, &nSenc) || nSenc == 0) return 0;
+  for(j = 0; j < saio->entry_count; j++)
+  {
+    int found = 0;
+    for(i = 0; i < nSenc && !found; i++)
+    {
+      MP4SampleEncryptionAtomPtr senc;
+      u64 start;
+      if(MP4GetListEntry(traf->sencList, i, (char **)&senc)) return 0;
+      start = senc->streamOffset + 16;
+      found = (base + saio->offsets[j] >= start) && (base + saio->offsets[j] <= start + senc->rawSize);
+    }
+    if(!found) return 0;
+  }
+  return 1;
+}
+
 static MP4Err mergeSampleAuxiliaryInformation(struct MP4TrackFragmentAtom *self,
                                               MP4MediaAtomPtr mdia)
 {
-  u32 i;
+  u32 i, total, inTraf;
   MP4Err err;
   MP4TrackFragmentHeaderAtomPtr tfhd;
   MP4MediaInformationAtomPtr minf;
   MP4SampleTableAtomPtr stbl;
+  MP4SampleSizeAtomPtr stsz;
 
   err = MP4NoErr;
 
   tfhd = (MP4TrackFragmentHeaderAtomPtr)self->tfhd;
   minf = (MP4MediaInformationAtomPtr)mdia->information;
   stbl = (MP4SampleTableAtomPtr)minf->sampleTable;
+  stsz = (MP4SampleSizeAtomPtr)stbl->SampleSize;
+
+  /* the samples of this fragment are already merged into the sample table */
+  total  = stsz ? stsz->sampleCount : 0;
+  inTraf = trafSampleCount(self);
 
   for(i = 0; i < self->saizList->entryCount; i++)
   {
@@ -696,17 +804,70 @@ static MP4Err mergeSampleAuxiliaryInformation(struct MP4TrackFragmentAtom *self,
     MP4SampleAuxiliaryInformationSizesAtomPtr saizOfStbl;
     MP4SampleAuxiliaryInformationOffsetsAtomPtr saioOfStbl;
     err = MP4GetListEntry(self->saizList, i, (char **)&saizOfTraf);
+    if(err) goto bail;
     err = MP4GetListEntry(self->saioList, i, (char **)&saioOfTraf);
+    if(err) goto bail;
 
     err = stbl->getSampleAuxiliaryInformation(
       stbl, (saizOfTraf->flags & 1), saizOfTraf->aux_info_type, saizOfTraf->aux_info_type_parameter,
       &saizOfStbl, &saioOfStbl);
     if(err) goto bail;
 
+    if(saizOfStbl == NULL || saioOfStbl == NULL)
+    {
+      /* first fragment with this kind of SAI: earlier samples have none */
+      err = MP4CreateSampleAuxiliaryInformationSizesAtom(&saizOfStbl);
+      if(err) goto bail;
+      err = MP4CreateSampleAuxiliaryInformationOffsetsAtom(&saioOfStbl);
+      if(err) goto bail;
+      saioOfStbl->offsetsInSenc = 1; /* until a fragment's offsets point somewhere else */
+      saizOfStbl->flags = saioOfStbl->flags = saizOfTraf->flags & 1;
+      saizOfStbl->aux_info_type = saioOfStbl->aux_info_type = saizOfTraf->aux_info_type;
+      saizOfStbl->aux_info_type_parameter                   = saioOfStbl->aux_info_type_parameter =
+        saizOfTraf->aux_info_type_parameter;
+      err = stbl->addAtom(stbl, (MP4AtomPtr)saizOfStbl);
+      if(err) goto bail;
+      err = stbl->addAtom(stbl, (MP4AtomPtr)saioOfStbl);
+      if(err) goto bail;
+      err = padSai(saizOfStbl, saioOfStbl, total >= inTraf ? total - inTraf : 0);
+      if(err) goto bail;
+    }
+
+    err = expandContiguousOffsets(saizOfTraf, saioOfTraf);
+    if(err) goto bail;
+    if(!offsetsPointIntoSenc(self, saioOfTraf, tfhd->base_data_offset)) saioOfStbl->offsetsInSenc = 0;
     err = saizOfStbl->mergeSizes((MP4AtomPtr)saizOfStbl, (MP4AtomPtr)saizOfTraf);
     if(err) goto bail;
     err = saioOfStbl->mergeOffsets((MP4AtomPtr)saioOfStbl, (MP4AtomPtr)saioOfTraf,
                                    tfhd->base_data_offset);
+    if(err) goto bail;
+  }
+
+  /* kinds of SAI this fragment lacks: its samples have none */
+  for(i = 0; i < stbl->SampleAuxiliaryInformationSizes->entryCount; i++)
+  {
+    MP4SampleAuxiliaryInformationSizesAtomPtr z;
+    MP4SampleAuxiliaryInformationOffsetsAtomPtr o;
+    err = MP4GetListEntry(stbl->SampleAuxiliaryInformationSizes, i, (char **)&z);
+    if(err) goto bail;
+    err = MP4GetListEntry(stbl->SampleAuxiliaryInformationOffsets, i, (char **)&o);
+    if(err) goto bail;
+    if(z->sample_count < total)
+    {
+      err = padSai(z, o, total - z->sample_count);
+      if(err) goto bail;
+    }
+  }
+
+  /* keep the senc payloads: the merged saio offsets point into them */
+  while(self->sencList->entryCount > 0)
+  {
+    MP4AtomPtr senc;
+    err = MP4GetListEntry(self->sencList, 0, (char **)&senc);
+    if(err) goto bail;
+    err = MP4AddListEntry(senc, stbl->sencSources);
+    if(err) goto bail;
+    err = MP4DeleteListEntry(self->sencList, 0);
     if(err) goto bail;
   }
 
@@ -1016,9 +1177,12 @@ MP4Err MP4CreateTrackFragmentAtom(MP4TrackFragmentAtomPtr *outAtom)
   self->setSampleDependency = setSampleDependency;
 
   self->useSignedCompositionTimeOffsets         = 0;
+  self->addAtom                                 = addAtom;
   self->mergeSampleAuxiliaryInformation         = mergeSampleAuxiliaryInformation;
   self->getSampleAuxiliaryInfoFromTrackFragment = getSampleAuxiliaryInfoFromTrackFragment;
 
+  err = MP4MakeLinkedList(&self->sencList);
+  if(err) goto bail;
   err = MP4MakeLinkedList(&self->saizList);
   if(err) goto bail;
   err = MP4MakeLinkedList(&self->saioList);

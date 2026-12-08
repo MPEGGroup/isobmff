@@ -378,8 +378,8 @@ bail:
 
 MP4_EXTERN(MP4Err) ISOSetSampleDescriptionType(MP4Handle sampleEntryH, u32 type)
 {
-  MP4Err err = MP4NoErr;
-  MP4AtomPtr esds;
+  MP4Err err                        = MP4NoErr;
+  MP4AtomPtr esds                   = NULL;
   MP4VisualSampleEntryAtomPtr entry = NULL;
 
   err = sampleEntryHToAtomPtr(sampleEntryH, (MP4AtomPtr *)&entry, MP4GenericSampleEntryAtomType);
@@ -392,10 +392,18 @@ MP4_EXTERN(MP4Err) ISOSetSampleDescriptionType(MP4Handle sampleEntryH, u32 type)
   if(type != MP4_FOUR_CHAR_CODE('m', 'p', '4', ' '))
   {
     err = MP4GetListEntryAtom(entry->ExtensionAtomList, MP4ESDAtomType, &esds);
+    if(err == MP4NotFoundErr)
+    {
+      err  = MP4NoErr; /* entries without an esds are fine */
+      esds = NULL;
+    }
     if(err) goto bail;
-    if(esds) esds->destroy(esds);
-    err = MP4DeleteListEntryAtom(entry->ExtensionAtomList, MP4ESDAtomType);
-    if(err) goto bail;
+    if(esds)
+    {
+      esds->destroy(esds);
+      err = MP4DeleteListEntryAtom(entry->ExtensionAtomList, MP4ESDAtomType);
+      if(err) goto bail;
+    }
   }
   /* DO NOT set the type of a sample description away from and back to MP4, as you'll lose the esds
    */

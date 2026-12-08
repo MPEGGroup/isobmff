@@ -56,6 +56,12 @@ static MP4Err LocalPutMovieIntoHandle(MP4Movie theMovie, MP4Handle movieH, u32 i
   meta  = movie->meta;
   meco  = movie->meco;
 
+  if(moov)
+  {
+    err = MP4CencPrepareWrite(movie->true_moov ? movie->true_moov : (MP4AtomPtr)moov, NULL, 0);
+    if(err) goto bail;
+  }
+
   if(movie->fileType == ISOMPEG4FileType) err = MP4MovieCreateDescriptors(theMovie);
   else if(moov)
   {
@@ -114,7 +120,8 @@ static MP4Err LocalPutMovieIntoHandle(MP4Movie theMovie, MP4Handle movieH, u32 i
 
   if(moov)
   {
-    err = moov->calculateSize((MP4AtomPtr)moov);
+    err = MP4CencPrepareWrite(NULL, (MP4AtomPtr)moov,
+                              moov->type == MP4MovieAtomType ? pre_data_size : 0);
     if(err) goto bail;
     moov_size = moov->size;
   }
